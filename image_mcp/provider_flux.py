@@ -5,6 +5,7 @@ https://docs.bfl.ai/api-reference/models/generate-or-edit-an-image-with-flux2-%5
 https://docs.bfl.ai/api-reference/models/generate-or-edit-an-image-with-flux2-%5Bklein%5D-9b
 https://docs.bfl.ai/api-reference/utility/get-result
 https://docs.us.bfl.ai/api_integration/integration_guidelines
+https://docs.bfl.ai/cookbook/video_start_from_images
 
 Submit once, poll the documented result URL, then fetch the image immediately.
 Signed delivery URLs expire; never persist or expose them to MCP clients.
@@ -30,6 +31,8 @@ MAX_PIXELS = 4 * 1024 * 1024
 POLL_TIMEOUT = 120
 POLL_INTERVAL = 1.0
 MAX_POLLS = 120
+DELIVERY_TIMEOUT = 60
+MAX_DOWNLOAD_ATTEMPTS = 3
 _PENDING = {"Pending", "Reasoning", "Generating"}
 _FAILED = {"Task not found", "Request Moderated", "Content Moderated", "No Card Generated", "Error", "Failed"}
 _UNSUPPORTED = ("quality", "complexity", "background", "output_compression", "moderation",
@@ -78,7 +81,8 @@ def _body(request: core.ImageRequest, dimensions: tuple[int, int] | None) -> dic
         payload.update(width=dimensions[0], height=dimensions[1])
     for index, reference in enumerate(request.references, start=1):
         field = "input_image" if index == 1 else f"input_image_{index}"
-        payload[field] = base64.b64encode(reference.data).decode("ascii")
+        encoded = base64.b64encode(reference.data).decode("ascii")
+        payload[field] = f"data:{reference.media_type};base64,{encoded}"
     return payload
 
 
@@ -121,18 +125,21 @@ def _poll_ready(url: str, host: str, task_id: str, headers: dict) -> dict:
         if remaining <= 0:
             break
         time.sleep(min(POLL_INTERVAL, remaining))
-        if time.monotonic() >= deadline:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
             break
-        state, _ = common.get_json(url, headers, allowed_hosts=(host,))
-        if time.monotonic() >= deadline:
-            break
+        try:
+            state, _ = common.get_json(url, headers, allowed_hosts=(host,), timeout=min(remaining, 30))
+        except core.ImageError as error:
+            if not getattr(error, "retryable", False):
+                raise
+            continue  # GET only; the paid submission is never repeated.
         if state.get("id") != task_id:
             raise core.ImageError("FLUX polling returned another task ID")
         status = state.get("status")
-        if status == "Ready":
+        # A terminal reply already received is useful even if the read ended late.
+        if status == "Ready" or (isinstance(status, str) and status in _FAILED):
             return state
-        if isinstance(status, str) and status in _FAILED:
-            raise core.ImageError(f"FLUX generation stopped: {status}")
         if not isinstance(status, str) or status not in _PENDING:
             raise core.ImageError("FLUX returned an unknown task status")
     raise core.ImageError("FLUX result timed out; request was submitted once, not retried")
@@ -145,7 +152,18 @@ def _sample(state: dict) -> bytes:
     if not _DELIVERY_HOST.fullmatch(parts.hostname) or not parts.path or parts.path == "/":
         raise core.ImageError("FLUX returned an unsupported delivery URL")
     # No API key or other authorization headers when downloading the public signed result.
-    return common.get_image(url, allowed_hosts=(parts.hostname,))
+    deadline = time.monotonic() + DELIVERY_TIMEOUT
+    for attempt in range(MAX_DOWNLOAD_ATTEMPTS):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        try:
+            return common.get_image(url, allowed_hosts=(parts.hostname,), timeout=min(remaining, 30))
+        except core.ImageError as error:
+            if not getattr(error, "retryable", False) or attempt + 1 == MAX_DOWNLOAD_ATTEMPTS:
+                raise
+            time.sleep(min(POLL_INTERVAL, max(0, deadline - time.monotonic())))
+    raise core.ImageError("FLUX delivery read timed out")
 
 
 def _valid_number(value) -> bool:
@@ -177,7 +195,13 @@ def generate(api_key: str, request: core.ImageRequest) -> core.Generation:
     meta, _ = common.post_json(f"{_API_BASE}/{request.model}", _body(request, dimensions), headers)
     task_id, url, host = _poll_url(meta)
     state = _poll_ready(url, host, task_id, headers)
-    image = common.decode_raster(_sample(state), request, expected=dimensions)
-    if image.width * image.height > MAX_PIXELS:
-        raise core.ImageError("FLUX output exceeds the studio pixel limit")
-    return core.Generation((image,), task_id, _usage(meta, state))
+    usage = _usage(meta, state)
+    if state["status"] != "Ready":
+        raise core.ImageError(f"FLUX generation stopped: {state['status']}", usage=usage)
+    try:
+        image = common.decode_raster(_sample(state), request, expected=dimensions)
+        if image.width * image.height > MAX_PIXELS:
+            raise core.ImageError("FLUX output exceeds the studio pixel limit")
+    except core.ImageError as error:
+        raise core.ImageError(f"FLUX generation completed but output could not be retrieved: {error}", usage=usage) from error
+    return core.Generation((image,), task_id, usage)

@@ -39,7 +39,7 @@ Select `provider` (`openai`, `gemini`, `grok`, `flux`) or an exact `model` ID. E
 
 | Provider | API key | Model IDs | Native options supported by this adapter |
 | --- | --- | --- | --- |
-| [OpenAI](https://developers.openai.com/api/docs/guides/image-generation) | `OPENAI_API_KEY` | `gpt-image-2.6-sunburst`, `gpt-image-2.6-flare`, `gpt-image-2.5-sunburst`, `gpt-image-2.5-flare` | Exact documented size, quality, selected complexity, masks/markup, still images and selected SVG/GIF modes; 1–10 images, up to 16 references. |
+| [OpenAI](https://developers.openai.com/api/docs/guides/image-generation) | `OPENAI_API_KEY` | `gpt-image-2.6-sunburst`, `gpt-image-2.6-flare`, `gpt-image-2.5-sunburst`, `gpt-image-2.5-flare` | Exact documented size, quality, selected complexity, masks/markup, still images and account-dependent 2.6 SVG/GIF modes; 1–10 images, up to 16 references. |
 | [Gemini](https://ai.google.dev/gemini-api/docs/image-generation) | `GEMINI_API_KEY` | `gemini-nano-banana-3`, `gemini-nano-banana-2.1` | 1K/2K native aspect ratios and documented sizes within local limits, complexity, transparency on Nano Banana 3, 1 image, up to 14 still references/14 MB inline. |
 | [Grok Imagine](https://docs.x.ai/developers/model-capabilities/images/generation) | `XAI_API_KEY` | `grok-imagine-image-2.0` | `size=auto`, native `aspect_ratio`, `resolution` of `1k`, `1.5k` or `2k`, `quality=low/medium/auto`, 1–10 images, up to 5 still references. |
 | [FLUX.2](https://docs.bfl.ai/flux_2/flux2_overview) | `BFL_API_KEY` | `flux-2-pro`, `flux-2-klein-9b` | `size=auto` or width×height in multiples of 16, up to 4,194,304 pixels and 3840 px longest edge; 1 image, up to 8 or 4 references respectively. |
@@ -72,7 +72,7 @@ Image Studio MCP lets a designer create a draft, edit it with reference photos a
 2. Copy `.env.example` to `.env` (PowerShell: `Copy-Item .env.example .env`; bash: `cp .env.example .env`). In a private editor, set at least one of the four provider API keys and a unique, random `IMAGE_MCP_TOKEN` of at least 32 characters. Generate a password locally with `python -c "import secrets; print(secrets.token_urlsafe(32))"` if Python is installed. Never commit `.env`.
 3. Follow [Docker](#docker) for the easiest local setup, or [Run locally](#run-locally) for Python. For a remote agent, deploy to your own HTTPS host or [Railway](#railway).
 4. Check `GET /health`, then follow [Connect](#connect). Ask your agent to run `list_models`, `list_providers`, `list_profiles`, and `get_budget`; these calls do not generate paid images.
-5. Start with one draft image, review the result, then use an existing image reference to edit it or queue variations.
+5. Start with `generate_image` using only a prompt (no OpenAI-only profile): `{"prompt":"A small terracotta vase on a plain table"}`. Review the result, then edit or queue variations. The default configured model is used. Expect separate provider billing.
 
 > A deployment is a private workspace for its owner and authorized projects, not a publicly shared service. Every user runs their own instance and supplies their own provider key(s). Localhost is accessible only to clients on the same machine; cloud clients need a reachable HTTPS endpoint.
 
@@ -132,7 +132,7 @@ Other MCP clients can connect if they support Streamable HTTP, the authenticatio
 
 The JSON blocks contain tool arguments. Use the same `project` throughout a workflow. Replace placeholders with values from the preceding tool.
 
-### Create a draft
+### Create a draft (OpenAI profile)
 
 Call `generate_image` once. The result includes a full-size link and a JPEG preview for raster formats. SVG has an original link only. The client must have access to retrieve the original.
 
@@ -177,7 +177,7 @@ Call `queue_images`. This example requests two paid images. The project belongs 
 }
 ```
 
-Pass the returned ID as `job` to `get_job` or `cancel_job`. With progress enabled, poll for `partial_jpeg`, a base64 preview. The provider may send up to three previews for a single new PNG, JPEG or WebP. Edits and multi-image items require progress off.
+Pass the returned ID as `job` to `get_job` or `cancel_job`. With progress enabled, poll for `partial_jpeg`, a base64 preview. The provider may send up to three previews for a single new PNG, JPEG or WebP. Edits and multi-image items require progress off. For each completed raster original, call `get_image_preview` with its original link and the same project to show the image directly in MCP; no anonymous links required.
 
 ### Choose another provider
 
@@ -206,7 +206,8 @@ A FLUX example: `{"provider":"flux","model":"flux-2-pro","prompt":"An editorial 
 | `upload_image` | Import a still PNG, JPEG or WebP as `data`. Returns an original link. |
 | `edit_image` | Supply `prompt`, `images` and optionally `mask` or `markup`. |
 | `queue_images` | Submit 1-20 generation or edit items. Returns a job ID. |
-| `get_job` | Read status, available preview and finished results by `job`. |
+| `get_job` | Read status, available partial preview and finished result links by `job`. |
+| `get_image_preview` | Return the authorized saved JPEG preview as MCP image content; works for direct and queued originals. |
 | `cancel_job` | Skip unsent work for a `job`. In-flight requests can still complete. |
 | `get_history` | Read recent prompts, settings, outcomes and links. Default `limit` is 10, maximum 50. Use `offset` for more. |
 | `get_image_info` | Look up an original by `image` URL or filename. Returns settings, usage when available and file size. |
@@ -250,7 +251,7 @@ Explicit arguments override profile settings. Other fields use server or provide
 
 Uploads are limited to 12 MiB before and after normalization and 16 megapixels. The server re-encodes each upload, corrects orientation and strips metadata. Retain the source separately.
 
-For edits, supply 1-16 still PNG, JPEG or WebP links or filenames from the same project (12 MiB per reference, 48 MiB total). The first is the target and the rest are references. External URLs are never fetched. An alpha mask must match the first image's size and format. Transparent areas mark what to change. A markup overlay must be a matching PNG with transparency. Choose one method. GIF output excludes masks and SVG output is generation-only.
+For edits, supply 1-16 still PNG, JPEG or WebP links or filenames from the same project (12 MiB per reference, 48 MiB total). The first is the target and the rest are references. External URLs are never fetched. An alpha mask must match the first image's size and format. Transparent areas mark what to change. A markup overlay must be a matching PNG with transparency. Choose one method. GIF output excludes masks and 2.6 SVG output supports generation and raster-input edits (one image, account/model dependent). The local GIF cumulative pixel limit is 64 million pixels across frames and results; 2.5 SVG/GIF are intentionally not offered pending verified model support.
 
 ## How it works
 
@@ -376,7 +377,8 @@ Use [.env.example](.env.example) locally or the service's **Variables** tab on R
 | `MONTHLY_LIMIT` | `900` | Positive integer shared across projects. The retired `DAILY_LIMIT` is ignored. |
 | `DATA_DIR` | `data` | Root for persistent state. Set to `/data` on Railway. |
 | `PROJECT_KEY_HASHES` | `{}` | JSON mapping of project names to unique SHA-256 hex digests. |
-| `PUBLIC_BASE_URL` | Automatic | External origin without `/mcp`. Falls back to HTTPS on `RAILWAY_PUBLIC_DOMAIN`, then local HTTP on `PORT`. |
+| `PUBLIC_BASE_URL` | Automatic | Exact HTTPS external origin without `/mcp` (HTTP loopback allowed). Falls back to HTTPS on `RAILWAY_PUBLIC_DOMAIN`, then localhost HTTP on `PORT`. |
+| `IMAGE_MCP_ALLOWED_ORIGINS` | Empty | Comma-separated exact trusted client browser origins, only when needed; no wildcards. Same-origin requests and clients that send no Origin are accepted. |
 | `HOST` | `0.0.0.0` | Listening interface. Use loopback for local development. |
 | `IMAGE_MCP_PUBLIC_LINKS` | `false` | Explicitly opt into unlisted image URLs accessible to anyone with the link. |
 | `IMAGE_MCP_STORAGE_LIMIT_BYTES` | `1073741824` | Shared image storage budget, including original and preview files. |
@@ -401,7 +403,7 @@ The service normalizes uploaded images and removes metadata. It is not a guarant
 
 A request for three images reserves three units before dispatch. With two units left, the server refuses the entire request. Failed and interrupted attempts remain counted. Uploads consume zero units. Crossing 80% triggers a warning in the response and server logs.
 
-The estimate for supported GPT Image 2.5 and 2.6 models uses USD 5 per million text input tokens, 8 per million image input tokens and 30 per million output tokens before discounts. Calls with missing usage details appear as unpriced. Grok uses provider-reported USD ticks when present (10^10 ticks per USD); FLUX uses reported settled credits (USD 0.01 per credit). Gemini usage is recorded but not converted to USD; such calls remain unpriced, never free. `get_usage` includes a per-provider breakdown. The shared attempt allowance is not a monetary ceiling. Check each provider's actual billing dashboard.
+The estimate for supported GPT Image 2.5 and 2.6 models uses USD 5 per million text input tokens, 8 per million image input tokens and 30 per million output tokens before discounts. Calls with missing usage details appear as unpriced. SVG authoring is billed separately, so SVG totals remain unpriced even when rendering token usage is known. Grok uses provider-reported USD ticks when present (10^10 ticks per USD); FLUX uses reported settled credits (USD 0.01 per credit). Gemini usage is recorded but not converted to USD; such calls remain unpriced, never free. `get_usage` includes a per-provider breakdown. If a provider returns known settled cost but image decoding/retrieval fails, retain that cost on the failed attempt. The shared attempt allowance is not a monetary ceiling. Check each provider's actual billing dashboard.
 
 ## Railway
 
@@ -424,6 +426,8 @@ Back up the full volume before migrations or rollback. For an existing installat
 
 The test suite uses synthetic images and fake provider responses, so it does not spend API credits. It checks request validation, per-project access, OAuth revocation, storage accounting, file lifecycle and the image API boundary. See [CI](.github/workflows/ci.yml) and [security reporting](SECURITY.md). Real provider capabilities depend on your account, model access and the current provider APIs.
 
+MCP requests validate Host against the public origin and Origin against the same origin or explicitly trusted browser origins. A reverse proxy must preserve the configured public Host; do not accept arbitrary forwarded hosts. Direct disconnected clients do not release an in-flight paid request slot early; already submitted work finishes into history when the process remains alive. Queue slow provider calls (particularly FLUX) rather than relying on a long direct HTTP request; Railway and other proxies may close idle connections. There is no automatic paid replay. Direct execution admits two requests and queue preflight admits one bounded reference-loading task; no more than 48 MiB reference bytes per request, and provider limits may be lower.
+
 Before sharing or deploying, configure a strong random owner credential, project-specific keys where needed, a private persistent volume, TLS, and reasonable usage and storage limits. The default installation is for one trusted owner and its authorized projects. The provider response and partial stream also have a bounded response size. On a restart, the service reconciles interrupted file writes using pending-file records and preserves unrelated legacy files.
 
 ## Troubleshooting
@@ -431,7 +435,7 @@ Before sharing or deploying, configure a strong random owner credential, project
 | Symptom | What to check |
 | --- | --- |
 | Health works but the client gets 401 | Use the full `/mcp` endpoint. Reconnect OAuth or check the bearer secret. Health is public. |
-| The client shows only two tools | Refresh tool discovery or reconnect. This release exposes 17 tools. |
+| The client shows only two tools | Refresh tool discovery or reconnect. This release exposes 18 tools. |
 | The image URL returns 404 or does not show in chat | Retrieve it with an authorized Bearer credential or use the preview attached to the MCP response. |
 | Storage limit reached | Inspect project storage and remove unneeded tracked files only after confirmation, or deliberately raise the configured limit. |
 | An edit cannot find an image | Use a raster link from the same server and project. Upload external photos first. |

@@ -26,7 +26,7 @@ import urllib.request
 from dataclasses import dataclass
 from typing import Callable, Any, Optional, Tuple
 
-from PIL import Image, UnidentifiedImageError
+from PIL import Image, ImageOps, UnidentifiedImageError
 
 GENERATIONS_ENDPOINT = "https://api.openai.com/v1/images/generations"
 EDITS_ENDPOINT = "https://api.openai.com/v1/images/edits"
@@ -58,6 +58,8 @@ TRANSPARENT_FORMATS = ("png", "webp")
 MAX_IMAGES_PER_CALL = 10
 GIF_FRAMES = (2, 16)
 GIF_FRAME_MS = (20, 2000)
+# Local processing limit, not a claimed provider limit.
+MAX_GIF_TOTAL_PIXELS = 64_000_000
 MAX_MASK_BYTES = MAX_REFERENCE_BYTES
 
 MEDIA_TYPES = {
@@ -72,6 +74,13 @@ PIL_FORMATS = {"png": "PNG", "jpeg": "JPEG", "webp": "WEBP", "gif": "GIF"}
 
 class ImageError(Exception):
     """A failure the user should hear about, not a crash."""
+
+    def __init__(self, message, *, usage=None, status_code=None, retryable=False):
+        super().__init__(message)
+        from .provider_common import safe_usage
+        self.usage = safe_usage(usage)
+        self.status_code = status_code
+        self.retryable = retryable
 
 
 @dataclass(frozen=True)
@@ -127,6 +136,7 @@ class Generation:
     images: Tuple[GeneratedImage, ...]
     request_id: str
     usage: dict[str, Any]
+    warnings: tuple[str, ...] = ()
 
 
 # --- validation ---------------------------------------------------------------
@@ -195,7 +205,9 @@ def _inspect(reference: Reference, role: str) -> tuple[str, tuple[int, int], boo
                 raise ImageError(f"{role} must be a still PNG, JPEG or WebP")
             image.load()
             has_alpha = image.mode in ("RGBA", "LA", "PA") or "transparency" in image.info
-            return str(image.format), image.size, has_alpha
+            if MEDIA_TYPES.get(image.format.lower()) != reference.media_type:
+                raise ImageError(f"{role} declared media type does not match the image")
+            return str(image.format), ImageOps.exif_transpose(image).size, has_alpha
     except (UnidentifiedImageError, OSError, SyntaxError, Image.DecompressionBombError) as error:
         raise ImageError(f"{role} {reference.filename!r} is not a readable image") from error
 
@@ -227,7 +239,7 @@ def _validate_markup(request: ImageRequest) -> None:
     if not request.references or request.mask:
         raise ImageError("markup requires references and excludes mask")
     with Image.open(io.BytesIO(overlay.data)) as image:
-        if image.format != "PNG" or image.size != _inspect(request.references[0], "image")[1]:
+        if image.format != "PNG" or ImageOps.exif_transpose(image).size != _inspect(request.references[0], "image")[1]:
             raise ImageError("markup must be a PNG matching the first image")
         if image.convert("RGBA").getchannel("A").getextrema()[0] == 255:
             raise ImageError("markup must contain transparent pixels")
@@ -245,6 +257,8 @@ def validate(request: ImageRequest) -> tuple[int, int] | None:
         raise ImageError("at most 16 references")
     if request.model.startswith("gpt-image-2.5") and request.complexity:
         raise ImageError("complexity requires a 2.6 model")
+    if request.model.startswith("gpt-image-2.5") and request.output_format in ("svg", "gif"):
+        raise ImageError("SVG and GIF require a 2.6 model in this server")
     if request.output_format == "gif" and request.mask:
         raise ImageError("GIF does not support masks")
     if request.progress and (request.is_edit or request.n != 1 or request.output_format not in ("jpeg", "png", "webp")):
@@ -276,8 +290,6 @@ def validate(request: ImageRequest) -> tuple[int, int] | None:
     if fmt == "svg":
         if request.n != 1:
             raise ImageError("SVG output makes exactly one image per call (n=1)")
-        if request.is_edit:
-            raise ImageError("SVG output is available only for new images, not edits")
 
     if fmt != "gif" and (request.frame_count is not None or request.frame_duration_ms is not None):
         raise ImageError("frame_count and frame_duration_ms apply only to output_format gif")
@@ -285,7 +297,11 @@ def validate(request: ImageRequest) -> tuple[int, int] | None:
     _within("frame_duration_ms", request.frame_duration_ms, GIF_FRAME_MS)
 
     _validate_mask(request)
-    return check_size(request.size)
+    expected = check_size(request.size)
+    if fmt == "gif" and expected is not None and request.frame_count is not None:
+        if expected[0] * expected[1] * request.frame_count * request.n > MAX_GIF_TOTAL_PIXELS:
+            raise ImageError("GIF exceeds local cumulative pixel limit")
+    return expected
 
 
 # --- request bodies -----------------------------------------------------------
@@ -334,6 +350,7 @@ def edit_body(request: ImageRequest) -> tuple[bytes, str]:
         fields = generation_body(request)
         fields["images"] = [_inline(ref) for ref in request.references]
         fields["markup"] = _inline(request.markup)
+        fields["store"] = False
         return json.dumps(fields).encode(), "application/json"
 
     boundary = f"image-mcp-{secrets.token_hex(16)}"
@@ -363,13 +380,12 @@ def edit_body(request: ImageRequest) -> tuple[bytes, str]:
 
 
 def _api_error_message(error: urllib.error.HTTPError) -> str:
-    """OpenAI explains refusals and bad parameters in the body; pass that on."""
+    """Expose status without reflecting arbitrary provider diagnostics."""
+    return f"image API answered HTTP {error.code}"
 
-    try:
-        detail = json.loads(error.read(65536).decode("utf-8"))["error"]["message"]
-    except (OSError, ValueError, KeyError, TypeError):
-        detail = error.reason
-    return f"image API answered {error.code}: {detail}"
+
+def _safe_request_id(value: str) -> str:
+    return value[:256] if value and value.isprintable() else ""
 
 
 def read_stream(response, progress):
@@ -387,11 +403,20 @@ def read_stream(response, progress):
         chunk = line[5:].strip()
         if chunk == b"[DONE]":
             break
-        event = json.loads(chunk)
+        try:
+            event = json.loads(chunk)
+        except (ValueError, UnicodeError) as error:
+            raise ImageError("image API returned invalid stream JSON") from error
+        if not isinstance(event, dict):
+            raise ImageError("image API returned unexpected stream event")
         if event.get("type") == "image_generation.partial_image":
+            if not isinstance(event.get("b64_json"), str):
+                raise ImageError("image API returned invalid partial image")
             progress(event["b64_json"])
         elif event.get("type") == "image_generation.completed":
             return {"data": [event], "usage": event.get("usage", {})}
+        elif event.get("type") in ("error", "image_generation.failed"):
+            raise ImageError("image API stream reported failure")
     raise ImageError("stream ended before completion")
 
 
@@ -403,17 +428,18 @@ def post(api_key: str, endpoint: str, body: bytes, content_type: str, progress=N
         method="POST",
     )
     try:
-        with urllib.request.urlopen(http_request, timeout=TIMEOUT_SECONDS) as response:
+        from .provider_common import _NoRedirect
+        with urllib.request.build_opener(_NoRedirect()).open(http_request, timeout=TIMEOUT_SECONDS) as response:
             if progress:
-                return read_stream(response, progress), response.headers.get("x-request-id", "")
+                return read_stream(response, progress), _safe_request_id(response.headers.get("x-request-id", ""))
             raw = response.read(MAX_PROVIDER_BODY_BYTES + 1)
             if len(raw) > MAX_PROVIDER_BODY_BYTES:
                 raise ImageError("image API response too large")
-            request_id = response.headers.get("x-request-id", "") or ""
+            request_id = _safe_request_id(response.headers.get("x-request-id", ""))
     except urllib.error.HTTPError as error:
-        raise ImageError(_api_error_message(error)) from error
+        raise ImageError(_api_error_message(error), status_code=error.code, retryable=error.code in (429, 500, 502, 503, 504)) from None
     except (urllib.error.URLError, TimeoutError, OSError) as error:
-        raise ImageError(f"image API unreachable: {error}") from error
+        raise ImageError("image API unreachable or timed out", retryable=True) from None
 
     try:
         payload = json.loads(raw)
@@ -456,6 +482,16 @@ def _decode_svg(data: bytes) -> GeneratedImage:
     return GeneratedImage(data, "svg", None, None)
 
 
+def _validate_alpha(image: Image.Image, background: str | None) -> None:
+    if background not in ("transparent", "opaque"):
+        return
+    alpha = image.convert("RGBA").getchannel("A").getextrema()[0]
+    if background == "transparent" and alpha == 255:
+        raise ImageError("image API returned no transparent pixels")
+    if background == "opaque" and alpha < 255:
+        raise ImageError("image API returned non-opaque pixels")
+
+
 def _decode_raster(data: bytes, fmt: str, expected: tuple[int, int] | None, request: ImageRequest) -> GeneratedImage:
     wanted = PIL_FORMATS[fmt]
     try:
@@ -465,15 +501,20 @@ def _decode_raster(data: bytes, fmt: str, expected: tuple[int, int] | None, requ
             if image.format != wanted:
                 raise ImageError(f"image API returned {image.format}, not {wanted}")
             size = image.size
-            if request.background == "transparent" and not ("A" in image.getbands() or "transparency" in image.info):
-                raise ImageError("image API returned no alpha channel")
+            if fmt != "gif":
+                image.load()
+                size = ImageOps.exif_transpose(image).size
+                _validate_alpha(image, request.background)
             frames = getattr(image, "n_frames", 1)
             if fmt == "gif":
                 if not GIF_FRAMES[0] <= frames <= GIF_FRAMES[1] or (request.frame_count and frames != request.frame_count):
                     raise ImageError("GIF frame count differs from requested animation")
+                if image.width * image.height * frames > MAX_GIF_TOTAL_PIXELS:
+                    raise ImageError("GIF exceeds local cumulative pixel limit")
                 for index in range(frames):
                     image.seek(index)
                     image.load()
+                    _validate_alpha(image, request.background)
                     if request.frame_duration_ms and abs(image.info.get("duration", 0) - request.frame_duration_ms) >= 10:
                         raise ImageError("GIF frame duration differs from requested animation")
             else:
@@ -481,7 +522,7 @@ def _decode_raster(data: bytes, fmt: str, expected: tuple[int, int] | None, requ
                     raise ImageError("unexpected animation")
                 image.load()
     except (UnidentifiedImageError, OSError, SyntaxError, Image.DecompressionBombError) as error:
-        raise ImageError(f"image API returned an unreadable image: {error}") from error
+        raise ImageError("image API returned an unreadable image") from error
     if expected is not None and size != expected:
         raise ImageError(f"image API returned {size[0]}x{size[1]}, asked for {expected[0]}x{expected[1]}")
     return GeneratedImage(data, fmt, size[0], size[1])
@@ -499,6 +540,7 @@ def decode_images(
     if len(items) != request.n:
         raise ImageError("image count differs from requested n")
     images = []
+    cumulative_gif_pixels = 0
     for item in items:
         encoded = item.get("b64_json") if isinstance(item, dict) else None
         if not isinstance(encoded, str) or not encoded or len(encoded) > (MAX_OUTPUT_BYTES * 4 // 3 + 4):
@@ -507,9 +549,19 @@ def decode_images(
             data = base64.b64decode(encoded, validate=True)
         except (binascii.Error, ValueError) as error:
             raise ImageError("image API returned invalid base64") from error
+        if not data or len(data) > MAX_OUTPUT_BYTES:
+            raise ImageError("image API returned an oversized or empty image")
         if request.output_format == "svg":
             images.append(_decode_svg(data))
         else:
+            if request.output_format == "gif":
+                try:
+                    with Image.open(io.BytesIO(data)) as animation:
+                        cumulative_gif_pixels += animation.width * animation.height * animation.n_frames
+                except (UnidentifiedImageError, OSError, SyntaxError, Image.DecompressionBombError) as error:
+                    raise ImageError("image API returned an unreadable image") from error
+                if cumulative_gif_pixels > MAX_GIF_TOTAL_PIXELS:
+                    raise ImageError("GIF exceeds local cumulative pixel limit")
             images.append(_decode_raster(data, request.output_format, expected, request))
     return tuple(images)
 
@@ -527,9 +579,15 @@ def generate(api_key: str, request: ImageRequest) -> Generation:
         payload, request_id = post(api_key, endpoint, json.dumps(stream_body).encode(), content_type, request.progress)
     else:
         payload, request_id = post(api_key, endpoint, body, content_type)
-    images = decode_images(payload, request, expected)
-    usage = payload.get("usage")
-    return Generation(images=images, request_id=request_id, usage=usage if isinstance(usage, dict) else {})
+    from .provider_common import safe_usage
+    usage = safe_usage(payload.get("usage"))
+    if isinstance(payload.get("svg_usage"), dict):
+        usage["svg_usage"] = safe_usage(payload["svg_usage"])
+    try:
+        images = decode_images(payload, request, expected)
+    except ImageError as error:
+        raise ImageError(str(error), usage=usage) from error
+    return Generation(images=images, request_id=request_id, usage=usage)
 
 
 def make_preview(image: GeneratedImage) -> bytes | None:
@@ -539,7 +597,7 @@ def make_preview(image: GeneratedImage) -> bytes | None:
         return None
     with Image.open(io.BytesIO(image.data)) as source:
         # Transparent areas turn white rather than black in the JPEG.
-        frame = source.convert("RGBA")
+        frame = ImageOps.exif_transpose(source).convert("RGBA")
     preview = Image.new("RGB", frame.size, (255, 255, 255))
     preview.paste(frame, mask=frame.getchannel("A"))
     preview.thumbnail((PREVIEW_LONGEST_SIDE, PREVIEW_LONGEST_SIDE))

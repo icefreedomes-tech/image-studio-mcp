@@ -90,7 +90,11 @@ class Router:
         for name, adapter in PROVIDERS.items():
             raw = adapter.capabilities()
             if name == "openai":
-                capabilities = {model: {**raw, "complexity": list(core.COMPLEXITIES) if model.startswith("gpt-image-2.6") else []}
+                capabilities = {model: {**raw,
+                                        "formats": list(core.OUTPUT_FORMATS if model.startswith("gpt-image-2.6") else ("png", "jpeg", "webp")),
+                                        "complexity": list(core.COMPLEXITIES) if model.startswith("gpt-image-2.6") else [],
+                                        "gif_svg_availability": "requires provider model/account access" if model.startswith("gpt-image-2.6") else "not offered by this adapter",
+                                        "gif_local_total_pixel_limit": core.MAX_GIF_TOTAL_PIXELS if model.startswith("gpt-image-2.6") else None}
                                 for model in adapter.MODELS}
             else:
                 capabilities = raw.get("models", raw)

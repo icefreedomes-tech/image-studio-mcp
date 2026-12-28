@@ -9,9 +9,9 @@ from PIL import Image
 from image_mcp import core, provider_grok as grok
 
 
-def picture(fmt="PNG", color=(0, 0, 0)):
+def picture(fmt="PNG", color=(0, 0, 0), size=(32, 24)):
     buffer = io.BytesIO()
-    Image.new("RGB", (32, 24), color).save(buffer, format=fmt)
+    Image.new("RGB", size, color).save(buffer, format=fmt)
     return buffer.getvalue()
 
 
@@ -168,3 +168,74 @@ def test_missing_credential_does_not_dispatch(monkeypatch):
     with pytest.raises(core.ImageError, match="XAI_API_KEY"):
         grok.generate("", request())
     assert not calls
+
+@pytest.mark.parametrize("ratio,size,warning", [
+    ("16:9", (160, 90), False),
+    ("16:9", (163, 90), False),
+    ("16:9", (170, 90), True),
+    ("9:19.5", (90, 195), False),
+    ("1:1", (200, 190), True),
+    ("1:1", (103, 100), False),
+    ("1:1", (104, 100), True),
+    ("auto", (160, 90), False),
+    (None, (160, 90), False),
+])
+def test_native_ratio_warning_does_not_discard_or_resize(monkeypatch, ratio, size, warning):
+    calls = mocked_response(monkeypatch, response([picture(size=size)], usage={"cost_in_usd_ticks":400000000}))
+    output = grok.generate("synthetic-key", request(aspect_ratio=ratio))
+    assert len(calls) == 1 and len(output.images) == 1
+    assert (output.images[0].width, output.images[0].height) == size
+    assert bool(output.warnings) == warning
+    if warning:
+        assert ratio in output.warnings[0] and f"{size[0]}x{size[1]}" in output.warnings[0]
+
+
+def test_native_mime_mismatch_rejected_before_conversion_and_keeps_cost(monkeypatch):
+    payload = response([picture("PNG")], usage={"cost_in_usd_ticks":800000000,"provider_echo":"not a numeric usage field"})
+    payload["data"][0]["mime_type"] = "image/jpeg"
+    calls = mocked_response(monkeypatch, payload)
+    with pytest.raises(core.ImageError) as failed:
+        grok.generate("synthetic-key", request(output_format="jpeg"))
+    assert len(calls) == 1
+    assert failed.value.usage == {"cost_in_usd_ticks":800000000}
+
+
+def test_response_count_failure_retains_sanitized_cost(monkeypatch):
+    calls = mocked_response(monkeypatch, {"data":[],"usage":{"cost_in_usd_ticks":400000000,"unknown":"not public metadata"}})
+    with pytest.raises(core.ImageError) as failed:
+        grok.generate("synthetic-key", request())
+    assert len(calls) == 1 and failed.value.usage == {"cost_in_usd_ticks":400000000}
+
+
+@pytest.mark.parametrize("size", [(7, 100), (16, 31)])
+def test_documented_minimum_reference_size_rejected_before_provider(monkeypatch, size):
+    ref = core.Reference(picture(size=size), "ref.png", "image/png")
+    calls = mocked_response(monkeypatch, response([picture()]))
+    with pytest.raises(core.ImageError):
+        grok.generate("synthetic-key", request(references=(ref,)))
+    assert not calls
+
+
+def test_documented_minimum_reference_size_accepted(monkeypatch):
+    ref = core.Reference(picture(size=(16,32)), "ref.png", "image/png")
+    calls = mocked_response(monkeypatch, response([picture()]))
+    assert grok.generate("synthetic-key", request(references=(ref,))).images
+    assert len(calls) == 1
+
+
+def test_native_matching_mime_still_allows_requested_local_conversion(monkeypatch):
+    payload = response([picture("JPEG")])
+    payload["data"][0]["mime_type"] = "image/jpeg"
+    calls = mocked_response(monkeypatch, payload)
+    generated = grok.generate("synthetic-key", request(output_format="png"))
+    assert len(calls) == 1 and generated.images[0].extension == "png"
+    with Image.open(io.BytesIO(generated.images[0].data)) as image:
+        assert image.format == "PNG"
+
+
+def test_native_ratio_warnings_preserve_image_order_in_batch(monkeypatch):
+    calls = mocked_response(monkeypatch, response([picture(size=(160,90)), picture(size=(90,160)), picture(size=(320,180))]))
+    generated = grok.generate("synthetic-key", request(n=3, aspect_ratio="16:9"))
+    assert len(calls) == 1
+    assert [(image.width,image.height) for image in generated.images] == [(160,90),(90,160),(320,180)]
+    assert len(generated.warnings) == 1 and "image 2" in generated.warnings[0]

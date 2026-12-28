@@ -21,6 +21,7 @@ import hmac
 import html
 import json
 import os
+import re
 import secrets
 import time
 import threading
@@ -70,9 +71,19 @@ class PendingLogin:
 
 class SingleUserOAuthProvider:
     def __init__(self, password: str, state_file: Path, base_url: str) -> None:
-        self.keys = json.loads(os.getenv("PROJECT_KEY_HASHES", "{}"))
-        if len(set(self.keys.values())) != len(self.keys):
-            raise ValueError("project keys must be distinct")
+        try:
+            keys = json.loads(os.getenv("PROJECT_KEY_HASHES", "{}"))
+            if not isinstance(keys, dict) or any(
+                not isinstance(name, str) or not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,62}", name)
+                or not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest)
+                for name, digest in keys.items()
+            ):
+                raise ValueError
+            if len(set(keys.values())) != len(keys) or _hash(password) in keys.values():
+                raise ValueError
+            self.keys = keys
+        except (ValueError, TypeError) as error:
+            raise ValueError("PROJECT_KEY_HASHES must map valid project slugs to unique SHA-256 digests, distinct from owner password") from error
         self.password = password
         self.state_file = state_file
         self.revoked = state_file.with_name("revoked-keys.json")

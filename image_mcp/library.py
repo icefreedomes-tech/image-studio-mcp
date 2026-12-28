@@ -6,9 +6,12 @@ import re
 from shutil import disk_usage
 
 from mcp.server.auth.middleware.auth_context import get_access_token
+from mcp_types import ImageContent
 from PIL import Image, ImageOps
 
 from . import core
+
+MAX_PREVIEW_BYTES = 2 * 1024**2
 
 
 def access(project):
@@ -82,6 +85,35 @@ def library_tools(mcp, cfg, ledger, provider, save, pattern, storage_lock, clean
         """Inspect settings and usage by original link."""
         path, info = lookup(project, image)
         return json.dumps(dict(info, bytes=path.stat().st_size))
+
+    @mcp.tool()
+    def get_image_preview(image: str, project: str = "default") -> list[ImageContent]:
+        """Return the bounded JPEG preview of a stored original as an MCP image attachment.
+
+        Works for completed queued images, without the client fetching a private URL.
+        Supply the original URL or filename. SVG and missing previews are not supported.
+        """
+        with storage_lock:
+            original, _ = lookup(project, image)
+            if original.suffix == ".svg":
+                raise ValueError("this image has no raster preview")
+            path = original.with_suffix(".jpg")
+            if not path.is_file():
+                raise ValueError("this image has no raster preview")
+            try:
+                if path.stat().st_size > MAX_PREVIEW_BYTES:
+                    raise ValueError("stored preview exceeds size limit")
+                with path.open("rb") as source:
+                    data = source.read(MAX_PREVIEW_BYTES + 1)
+                if not data or len(data) > MAX_PREVIEW_BYTES:
+                    raise ValueError("stored preview exceeds size limit or is empty")
+                with Image.open(io.BytesIO(data), formats=["JPEG"]) as preview:
+                    if max(preview.size) > core.PREVIEW_LONGEST_SIDE or getattr(preview, "is_animated", False):
+                        raise ValueError("stored preview dimensions exceed limits")
+                    preview.load()
+            except (OSError, Image.DecompressionBombError) as exc:
+                raise ValueError("stored preview is not a readable JPEG") from exc
+        return [ImageContent(type="image", data=base64.b64encode(data).decode("ascii"), mime_type="image/jpeg")]
 
     @mcp.tool()
     def delete_image(image: str, confirm: bool, project: str = "default") -> str:

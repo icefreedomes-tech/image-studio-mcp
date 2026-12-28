@@ -10,6 +10,7 @@ does not upload files, fetch result URLs, or retry a potentially paid call.
 from __future__ import annotations
 
 import base64
+from fractions import Fraction
 
 from . import core, provider_common
 
@@ -26,6 +27,9 @@ QUALITIES = ("low", "medium", "auto")
 FORMATS = ("png", "jpeg", "webp")
 MAX_REFERENCES = 5
 MAX_IMAGES = 10
+MIN_REFERENCE_EDGE = 8
+MIN_REFERENCE_PIXELS = 512
+RATIO_WARNING_TOLERANCE = Fraction(3, 100)
 
 # These fields do not have equivalent Grok image request options.
 _UNSUPPORTED = (
@@ -41,6 +45,9 @@ def capabilities() -> dict:
             "editing": True,
             "max_references": MAX_REFERENCES,
             "max_images": MAX_IMAGES,
+            "min_reference_edge": MIN_REFERENCE_EDGE,
+            "min_reference_pixels": MIN_REFERENCE_PIXELS,
+            "geometry": "provider-native dimensions; warn if explicit ratio deviates by more than 3%",
             "size": ["auto"],
             "aspect_ratios": list(ASPECT_RATIOS),
             "resolutions": list(RESOLUTIONS),
@@ -75,7 +82,10 @@ def validate(request: core.ImageRequest) -> None:
     _require_choice("quality", request.quality, QUALITIES)
     if type(request.n) is not int or not 1 <= request.n <= MAX_IMAGES:
         raise core.ImageError("Grok n must be between 1 and 10")
-    provider_common.validate_common(request, max_references=MAX_REFERENCES)
+    provider_common.validate_common(
+        request, max_references=MAX_REFERENCES,
+        min_reference_edge=MIN_REFERENCE_EDGE, min_reference_pixels=MIN_REFERENCE_PIXELS,
+    )
 
 
 def _inline_image(reference: core.Reference) -> dict[str, str]:
@@ -118,13 +128,30 @@ def _images(payload: dict, request: core.ImageRequest) -> tuple[core.GeneratedIm
         if mime_type is not None and mime_type not in ("image/png", "image/jpeg", "image/webp"):
             raise core.ImageError("Grok returned an unsupported image MIME type")
         raw = provider_common.decode_base64(item.get("b64_json"))
-        result.append(provider_common.decode_raster(raw, request))
+        result.append(provider_common.decode_raster(raw, request, claimed_mime=mime_type))
     return tuple(result)
+
+
+def _ratio_warnings(request: core.ImageRequest, images: tuple[core.GeneratedImage, ...]) -> tuple[str, ...]:
+    """Native output sizing is approximate; retain paid images and flag material ratio drift."""
+    ratio = request.aspect_ratio
+    if ratio is None or ratio == "auto":
+        return ()
+    width, height = (Fraction(part) for part in ratio.split(":"))
+    expected = width / height
+    warnings = []
+    for index, image in enumerate(images, start=1):
+        if image.width is None or image.height is None:
+            continue  # Still-image decode normally guarantees dimensions.
+        actual = Fraction(image.width, image.height)
+        if abs(actual / expected - 1) > RATIO_WARNING_TOLERANCE:
+            warnings.append(f"Grok image {index}: requested aspect ratio {ratio}, received {image.width}x{image.height} (native dimensions retained)")
+    return tuple(warnings)
 
 
 def generate(api_key: str, request: core.ImageRequest) -> core.Generation:
     validate(request)
-    if not api_key or not api_key.strip():
+    if not isinstance(api_key, str) or not api_key.strip():
         raise core.ImageError("XAI_API_KEY is not configured")
     endpoint, body = _request_body(request)
     payload, request_id = provider_common.post_json(
@@ -132,6 +159,11 @@ def generate(api_key: str, request: core.ImageRequest) -> core.Generation:
     )
     if not isinstance(payload, dict):
         raise core.ImageError("Grok returned an invalid response")
-    images = _images(payload, request)
-    usage = payload.get("usage")
-    return core.Generation(images, request_id, provider_common.safe_usage(usage))
+    usage = provider_common.safe_usage(payload.get("usage"))
+    try:
+        images = _images(payload, request)
+    except core.ImageError as error:
+        # A paid request may already have returned authoritative usage even
+        # when its raster/count/MIME contract fails; never lose that cost.
+        raise core.ImageError(str(error), usage=usage) from error
+    return core.Generation(images, request_id, usage, warnings=_ratio_warnings(request, images))

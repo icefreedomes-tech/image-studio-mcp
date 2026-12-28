@@ -63,7 +63,7 @@ def test_generate_contract_and_private_storage(monkeypatch):
     assert headers == {"x-goog-api-key": "synthetic-key", "Api-Revision": "2026-05-20"}
     assert body["store"] is False
     assert "synthetic-key" not in json.dumps(body)
-    assert body["response_format"] == {"type": "image", "mime_type": "image/png",
+    assert body["response_format"] == {"type": "image", "mime_type": "image/png", "delivery": "inline",
                                        "aspect_ratio": "16:9", "image_size": "1K"}
     assert body["generation_config"] == {"thinking_level": "minimal"}
     assert result.images[0].data == raw
@@ -90,7 +90,7 @@ def test_webp_transparency_is_native_png_then_converted(monkeypatch):
     calls = mock_response(monkeypatch, completed(output(raw)))
     result = gemini.generate("synthetic-key", req(output_format="webp", background="transparent"))
     assert calls[0][1]["response_format"] == {
-        "type": "image", "mime_type": "image/png", "background": "transparent",
+        "type": "image", "mime_type": "image/png", "delivery": "inline", "background": "transparent",
     }
     with Image.open(io.BytesIO(result.images[0].data)) as image:
         assert image.format == "WEBP"
@@ -185,3 +185,99 @@ def test_capabilities_json_and_dimensions():
             assert max(width, height) <= core.MAX_EDGE
             assert width * height <= core.MAX_PIXELS
             gemini.validate(replace(req(size=native), model=model))
+
+
+def test_usage_preserves_documented_modality_breakdown(monkeypatch):
+    usage = {
+        "total_input_tokens": 30, "total_output_tokens": 1127,
+        "total_thought_tokens": 5, "total_tokens": 1162,
+        "input_tokens_by_modality": [{"modality": "text", "tokens": 10},
+                                     {"modality": "image", "tokens": 20}],
+        "output_tokens_by_modality": [{"modality": "image", "tokens": 1120},
+                                      {"modality": "text", "tokens": 7}],
+        "total_cached_tokens": 5,
+        "cached_tokens_by_modality": [{"modality": "text", "tokens": 5}],
+        "total_tool_use_tokens": 0, "tool_use_tokens_by_modality": [],
+    }
+    mock_response(monkeypatch, completed(output(raster()), usage=usage))
+    result = gemini.generate("synthetic-key", req())
+    assert result.usage["total_input_tokens"] == 30
+    assert result.usage["total_thought_tokens"] == 5
+    assert result.usage["input_tokens_by_modality"] == {"text": 10, "image": 20}
+    assert result.usage["output_tokens_by_modality"] == {"image": 1120, "text": 7}
+    assert result.usage["cached_tokens_by_modality"] == {"text": 5}
+    assert result.usage["tool_use_tokens_by_modality"] == {}
+
+
+@pytest.mark.parametrize("bad_rows", [
+    [{"modality": "text", "tokens": 5}, {"modality": "text", "tokens": 5}],
+    [{"modality": "unknown", "tokens": 1}],
+    [{"modality": "image", "tokens": -1}],
+    [{"modality": "text", "tokens": True}],
+    [{"modality": "text", "tokens": 1.5}],
+    [{"modality": ["image"], "tokens": 12}],
+    [{"tokens": 1}],
+    [None],
+    "not a list",
+    [{"modality": "text", "tokens": 1}] * 6,
+])
+def test_malformed_usage_is_not_mistaken_for_full_breakdown(monkeypatch, bad_rows):
+    usage = {"total_input_tokens": 10, "total_output_tokens": -1,
+             "total_thought_tokens": True, "total_cached_tokens": 10**19,
+             "input_tokens_by_modality": bad_rows, "private_url": "https://example.invalid/synthetic"}
+    mock_response(monkeypatch, completed(output(raster()), usage=usage))
+    result = gemini.generate("synthetic-key", req())
+    assert result.usage == {"total_input_tokens": 10}
+
+
+def test_usage_drops_nonusage_data_and_extra_modality_fields(monkeypatch):
+    usage = {"total_output_tokens": 1120, "custom_numeric": 99,
+             "output_tokens_by_modality": [{"modality": "image", "tokens": 1120,
+                                            "untrusted_value": "not metadata"}]}
+    mock_response(monkeypatch, completed(output(raster()), usage=usage))
+    assert gemini.generate("synthetic-key", req()).usage == {
+        "total_output_tokens": 1120, "output_tokens_by_modality": {"image": 1120},
+    }
+
+
+@pytest.mark.parametrize("response", [
+    completed(output(b"not an image")),
+    completed(output(raster()), output(raster())),
+    {"status": "failed", "steps": [], "usage": {"total_input_tokens": 15, "total_output_tokens": 1120}},
+])
+def test_paid_response_decode_failure_preserves_known_usage(monkeypatch, response):
+    calls = mock_response(monkeypatch, response)
+    with pytest.raises(core.ImageError) as error:
+        gemini.generate("synthetic-key", req())
+    assert len(calls) == 1
+    assert error.value.usage == {"total_input_tokens": 15, "total_output_tokens": 1120}
+
+@pytest.mark.parametrize("fmt,mime", [("PNG", "image/png"), ("JPEG", "image/jpeg")])
+def test_optional_response_mime_detected_from_valid_raster(monkeypatch, fmt, mime):
+    raw = raster(fmt=fmt)
+    part = output(raw, mime)
+    del part["mime_type"]
+    calls = mock_response(monkeypatch, completed(part))
+    result = gemini.generate("synthetic-key", req(output_format=fmt.lower()))
+    assert result.images[0].data == raw
+    assert calls[0][1]["response_format"]["delivery"] == "inline"
+
+def test_paid_invalid_response_preserves_only_sanitized_modality_usage(monkeypatch):
+    usage = {
+        "total_output_tokens": 1120,
+        "output_tokens_by_modality": [{"modality": "image", "tokens": 1120, "private": "discard"}],
+        "total_input_tokens": -1,
+        "unknown_numeric": 3,
+    }
+    mock_response(monkeypatch, completed(output(b"not an image"), usage=usage))
+    with pytest.raises(core.ImageError) as error:
+        gemini.generate("synthetic-key", req())
+    assert error.value.usage == {
+        "total_output_tokens": 1120, "output_tokens_by_modality": {"image": 1120},
+    }
+
+
+def test_invalid_explicit_mime_not_treated_as_missing(monkeypatch):
+    mock_response(monkeypatch, completed(output(raster(), None)))
+    with pytest.raises(core.ImageError, match="MIME"):
+        gemini.generate("synthetic-key", req())

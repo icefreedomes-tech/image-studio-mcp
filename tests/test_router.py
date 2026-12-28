@@ -42,12 +42,12 @@ def routed(monkeypatch, tmp_path):
             assert headers["x-key"] == "flux-synthetic"
             return {"id": "task-one", "polling_url": "https://api.bfl.ai/v1/get_result?id=task-one"}, "f1"
         raise AssertionError("unexpected provider endpoint")
-    def poll(endpoint, headers, allowed_hosts):
+    def poll(endpoint, headers, allowed_hosts, timeout=30):
         assert headers["x-key"] == "flux-synthetic"
         assert endpoint == "https://api.bfl.ai/v1/get_result?id=task-one"
         assert tuple(allowed_hosts) == ("api.bfl.ai",)
         return {"id": "task-one", "status": "Ready", "cost": 4, "result": {"sample": "https://delivery.bfl.ai/synthetic"}}, "f2"
-    def download(endpoint, allowed_hosts):
+    def download(endpoint, allowed_hosts, timeout=30):
         assert endpoint == "https://delivery.bfl.ai/synthetic" and tuple(allowed_hosts) == ("delivery.bfl.ai",)
         return image.data
     monkeypatch.setattr(provider_common, "post_json", post)
@@ -137,7 +137,7 @@ def test_failure_is_counted_once_no_fallback(routed, monkeypatch):
 
 
 def test_non_openai_only_configuration(tmp_path):
-    env = {"IMAGE_MCP_TOKEN": PASSWORD, "GEMINI_API_KEY": "gemini-synthetic", "DATA_DIR": str(tmp_path)}
+    env = {"IMAGE_MCP_TOKEN": PASSWORD, "GEMINI_API_KEY": "gemini-synthetic", "DATA_DIR": str(tmp_path), "PUBLIC_BASE_URL": "https://example.test"}
     config = Config.from_env(env)
     assert config.model == provider_gemini.DEFAULT_MODEL and not config.openai_api_key
     assert "gemini-synthetic" not in repr(config)

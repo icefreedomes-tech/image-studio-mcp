@@ -121,8 +121,7 @@ def test_validate_accepts_every_documented_option():
 
 def test_edit_specific_rules():
     ref = reference(image_bytes(64, 64))
-    with pytest.raises(core.ImageError, match="SVG"):
-        core.validate(request(output_format="svg", references=(ref,)))
+    core.validate(request(output_format="svg", references=(ref,)))
     with pytest.raises(core.ImageError, match="mask"):
         core.validate(request(mask=reference(image_bytes(64, 64, mode="RGBA"))))
 

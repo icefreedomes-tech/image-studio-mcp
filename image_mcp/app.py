@@ -14,6 +14,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field, fields
 from datetime import datetime, timezone
 from pathlib import Path
+from urllib.parse import urlsplit
 from typing import Literal, Optional
 from pydantic import StrictInt, StrictStr
 
@@ -26,8 +27,9 @@ from starlette.applications import Starlette
 from starlette.requests import Request
 from starlette.responses import FileResponse, PlainTextResponse, Response
 
-from . import core, router as routing
+from . import core, router as routing, provider_common
 from .ledger import Ledger, DEFAULT_LIMIT, WARNING_PERCENT, estimate
+from .admission import Admission
 from .jobs import Queue, job_tools, options
 from .library import access, library_tools
 from mcp.server.auth.middleware.auth_context import get_access_token
@@ -58,6 +60,51 @@ class ConfigError(Exception):
     pass
 
 
+_LOOPBACK = ("localhost", "127.0.0.1", "::1")
+
+
+def parse_origin(value: str):
+    try:
+        parsed = urlsplit(value)
+        if (parsed.scheme not in ("http", "https") or not parsed.hostname
+                or parsed.username is not None or parsed.password is not None
+                or parsed.path not in ("", "/") or parsed.query or parsed.fragment
+                or any(ord(char) <= 32 or ord(char) == 127 for char in value)
+                or "*" in value or "\\" in value):
+            raise ValueError
+        port = parsed.port if parsed.port is not None else (443 if parsed.scheme == "https" else 80)
+        if port == 0:
+            raise ValueError
+        if parsed.scheme == "http" and parsed.hostname not in _LOOPBACK:
+            raise ValueError
+        return parsed, port
+    except (ValueError, TypeError) as error:
+        raise ConfigError("PUBLIC_BASE_URL and allowed origins must be exact HTTPS origins (HTTP loopback allowed)") from error
+
+
+def transport_settings(config):
+    parsed, port = parse_origin(config.public_base_url)
+    default_port = 443 if parsed.scheme == "https" else 80
+    names = _LOOPBACK if parsed.hostname in _LOOPBACK else (parsed.hostname,)
+    hosts, origins = set(), set()
+    for name in names:
+        host = f"[{name}]" if ":" in name else name
+        hosts.add(f"{host}:{port}")
+        origins.add(f"{parsed.scheme}://{host}:{port}")
+        if port == default_port:
+            hosts.add(host)
+            origins.add(f"{parsed.scheme}://{host}")
+    hosts.add(parsed.netloc)
+    origins.add(config.public_base_url.rstrip("/"))
+    for value in config.allowed_origins:
+        extra, extra_port = parse_origin(value)
+        origins.add(value.rstrip("/"))
+        if extra_port == (443 if extra.scheme == "https" else 80):
+            h = f"[{extra.hostname}]" if ":" in extra.hostname else extra.hostname
+            origins.add(f"{extra.scheme}://{h}")
+    return TransportSecuritySettings(enable_dns_rebinding_protection=True,
+                                     allowed_hosts=sorted(hosts), allowed_origins=sorted(origins))
+
 @dataclass(frozen=True)
 class Config:
     token: str = field(repr=False)
@@ -72,6 +119,7 @@ class Config:
     gemini_api_key: str = field(default='', repr=False)
     xai_api_key: str = field(default='', repr=False)
     bfl_api_key: str = field(default='', repr=False)
+    allowed_origins: tuple[str, ...] = ()
 
     @property
     def provider_keys(self):
@@ -109,6 +157,10 @@ class Config:
             base_url = f"https://{env['RAILWAY_PUBLIC_DOMAIN']}"
         if not base_url:
             base_url = f"http://127.0.0.1:{env.get('PORT', '8000')}"
+        parse_origin(base_url)
+        allowed_origins = tuple(v.strip().rstrip('/') for v in env.get('IMAGE_MCP_ALLOWED_ORIGINS', '').split(',') if v.strip())
+        for origin in allowed_origins:
+            parse_origin(origin)
 
         try:
             monthly_limit = int(env.get("MONTHLY_LIMIT", str(DEFAULT_LIMIT)))
@@ -137,6 +189,7 @@ class Config:
             model=model,
             gemini_api_key=keys['gemini'], xai_api_key=keys['grok'], bfl_api_key=keys['flux'],
             public_links=public_links == "true", storage_limit_bytes=storage_limit, max_body_bytes=body_limit,
+            allowed_origins=allowed_origins,
         )
 
 
@@ -202,7 +255,7 @@ def save_image(image_dir: Path, image: core.GeneratedImage, preview: bytes | Non
     return stem
 
 
-def load_reference(config: Config, link: str, role: str) -> core.Reference:
+def load_reference(config: Config, link: str, role: str, max_bytes=core.MAX_REFERENCE_BYTES) -> core.Reference:
     """Read an input image from this server's own files, named by its link."""
 
     prefix = f"{config.public_base_url}/i/"
@@ -217,9 +270,14 @@ def load_reference(config: Config, link: str, role: str) -> core.Reference:
     path = config.image_dir / name
     if not path.is_file():
         raise ToolError(f"{role} {name} is not on this server")
-    if path.stat().st_size > core.MAX_REFERENCE_BYTES:
-        raise ToolError(f"{role} exceeds 12 MiB")
-    return core.Reference(data=path.read_bytes(), filename=name, media_type=MEDIA_TYPES[extension])
+    limit = min(core.MAX_REFERENCE_BYTES, max_bytes)
+    if limit <= 0 or path.stat().st_size > limit:
+        raise ToolError(f"{role} exceeds the reference byte limit (12 MiB each, 48 MiB combined or lower provider limit)")
+    with path.open("rb") as file:
+        data = file.read(limit + 1)
+    if len(data) > limit:
+        raise ToolError("reference exceeds combined byte limit")
+    return core.Reference(data=data, filename=name, media_type=MEDIA_TYPES[extension])
 
 
 def _summary(config: Config, request: core.ImageRequest, saved: list[tuple[str, core.GeneratedImage, bool]],
@@ -246,6 +304,7 @@ def _summary(config: Config, request: core.ImageRequest, saved: list[tuple[str, 
         f"Request id: {generation.request_id or 'n/a'}",
         f"UTC month: {budget.budget()['used']} of {config.monthly_limit}",
     ]
+    lines.extend(f"Warning: {warning}" for warning in generation.warnings)
     return "\n".join(lines)
 
 
@@ -304,15 +363,23 @@ def build_mcp(config: Config, generator: Generator) -> MCPServer:
         if set(args) - {f.name for f in fields(core.ImageRequest)} or {"references", "progress"} & args.keys():
             raise ValueError("unsupported arguments")
 
+        name, selected_model = router.resolve(args.get("provider"), args.get("model"))
+        remaining = core.MAX_TOTAL_REFERENCE_BYTES
+        if name == "gemini":
+            remaining = min(remaining, routing.provider_gemini.MAX_INLINE_BYTES)
+
         def ref(link, role):
+            nonlocal remaining
             if not isinstance(link, str):
                 raise ValueError("reference must be a string")
-            name = link.strip().removeprefix(config.public_base_url + "/i/")
-            if not FILE_NAME.fullmatch(name) or not budget.info(project, name.removesuffix(".jpg"), preview=name.endswith(".jpg")):
-                raise ValueError("unknown project image")
-            return load_reference(config, link, role)
+            filename = link.strip().removeprefix(config.public_base_url + "/i/")
+            with storage_lock:
+                if not FILE_NAME.fullmatch(filename) or not budget.info(project, filename.removesuffix(".jpg"), preview=filename.endswith(".jpg")):
+                    raise ValueError("unknown project image")
+                result = load_reference(config, link, role, remaining)
+                remaining -= len(result.data)
+                return result
 
-        name, selected_model = router.resolve(args.get("provider"), args.get("model"))
         if name != "openai" and profile is not None:
             raise core.ImageError("presets currently support OpenAI only; choose native provider options explicitly")
         chosen = options(profile, selected_model, args)
@@ -328,8 +395,7 @@ def build_mcp(config: Config, generator: Generator) -> MCPServer:
 
     async def direct(args):
         try:
-            request = build(**{k: v for k, v in args.items() if k != "direct"})
-            return await run(request, args["project"])
+            return await run(lambda: build(**{k: v for k, v in args.items() if k != "direct"}), args["project"])
         except (ValueError, core.ImageError) as error:
             raise ToolError(str(error)) from error
 
@@ -345,7 +411,7 @@ def build_mcp(config: Config, generator: Generator) -> MCPServer:
                         previews.append(ImageContent(type="image", data=base64.b64encode(preview).decode(), mime_type="image/jpeg"))
                 names = [f"{stem}.{img.extension}" for stem, img, _ in saved]
                 result = dict(images=[config.public_base_url + "/i/" + name for name in names],
-                              usage=generation.usage, request_id=generation.request_id)
+                              usage=generation.usage, request_id=generation.request_id, warnings=list(generation.warnings))
                 budget.finish(event, result, names, cost)
             except BaseException:
                 for stem, image, _ in saved:
@@ -355,41 +421,60 @@ def build_mcp(config: Config, generator: Generator) -> MCPServer:
                 clear_pending(config.image_dir, stem)
         return saved, previews
 
-    gate = asyncio.Semaphore(2)
+    admission = Admission(2)
 
-    async def run(request: core.ImageRequest, project: str, state=None) -> Content:
-        router.validate(request)
-        settings = {f.name: getattr(request, f.name) for f in fields(request)
-                    if f.name not in ("references", "mask", "markup", "progress")}
-        settings["images"] = [ref.filename for ref in request.references]
-        async with gate:
-            if state is not None and state["status"] == "cancelled":
-                raise ValueError("job cancelled")
+    async def run(build_request, project: str, state=None) -> Content:
+        async def execute(abandoned):
+            def check_cancelled():
+                if abandoned.is_set() or (state is not None and state["status"] == "cancelled"):
+                    raise ValueError("job cancelled before dispatch")
+
+            check_cancelled()
             token = get_access_token()
             if token is None or not await provider.load_access_token(token.token):
                 raise ValueError("access revoked")
+            request = await asyncio.to_thread(build_request)
+            await asyncio.to_thread(router.validate, request)
+            check_cancelled()
+            if not await provider.load_access_token(token.token):
+                raise ValueError('access revoked')
+            check_cancelled()
+            settings = {f.name: getattr(request, f.name) for f in fields(request)
+                        if f.name not in ("references", "mask", "markup", "progress")}
+            settings["images"] = [ref.filename for ref in request.references]
             with storage_lock:
                 check_storage()
             event, warn = budget.reserve(project, request.n, settings)
             warning = f"Warning: {WARNING_PERCENT}% of monthly allowance reached." if warn else ""
             if warn:
                 log.warning(warning)
-            cost = None
+            cost, usage = None, {}
             try:
                 generation = await asyncio.to_thread(router.generate, request)
+                usage = generation.usage
+                cost = None if request.output_format == "svg" else estimate(request.model, usage)
                 if len(generation.images) != request.n:
                     raise core.ImageError("unexpected image count")
-                cost = estimate(request.model, generation.usage)
                 saved, previews = await asyncio.to_thread(save_all, generation, event, cost)
+            except asyncio.CancelledError:
+                budget.finish(event, {'warning': warning, 'usage': usage}, cost=cost, status='interrupted')
+                raise
             except Exception as exc:
-                budget.finish(event, {"warning": warning}, cost=cost, status="failed")
+                if isinstance(exc, core.ImageError) and exc.usage:
+                    usage = provider_common.safe_usage(exc.usage)
+                    cost = None if request.output_format == "svg" else estimate(request.model, usage)
+                budget.finish(event, {"warning": warning, "usage": usage}, cost=cost, status="failed")
                 reason = str(exc) if isinstance(exc, core.ImageError) else "Image processing failed"
                 raise ValueError(reason + " " + warning) from exc
-        log.info("Saved %d images for event %d", len(saved), event)
-        summary = _summary(config, request, saved, generation, budget)
-        if cost is not None:
-            summary += f"\nEstimated USD: {cost:.6f}"
-        return [TextContent(type="text", text=summary + "\n" + warning), *previews]
+            log.info("Saved %d images for event %d", len(saved), event)
+            summary = _summary(config, request, saved, generation, budget)
+            if cost is not None:
+                summary += f"\nEstimated USD: {cost:.6f}"
+            elif request.output_format == "svg":
+                summary += "\nUSD total unpriced: SVG authoring is billed separately."
+            return [TextContent(type="text", text=summary + "\n" + warning), *previews]
+
+        return await admission.run(execute)
 
     job_tools(mcp, Queue(build, run, router.validate), router)
 
@@ -434,8 +519,8 @@ def build_mcp(config: Config, generator: Generator) -> MCPServer:
         complexity: low, medium or high (2.6 models; API default high). Lower is
             faster for simple pictures.
         background: transparent (png or webp only), opaque or auto.
-        output_format: png (default), jpeg, webp, gif (animated) or svg (vector,
-            one image per call, no edits).
+        output_format: png (default), jpeg, webp; 2.6 models may support gif (animated) or svg (vector,
+            one image per call; account-dependent).
         output_compression: 0-100, jpeg and webp only.
         moderation: auto (default) or low.
         n: how many images, 1-10. Each one counts against the monthly limit.
@@ -482,7 +567,7 @@ def build_mcp(config: Config, generator: Generator) -> MCPServer:
             same size and format as the first image; its transparent areas mark
             what to change. Generate one with background="transparent".
         markup: link to a transparent PNG overlay matching the first image, instead of mask.
-        The other options work exactly as in generate_image (no svg output here).
+        The other options work as in generate_image; 2.6 SVG edits use raster input only.
 
         Show each attached preview and the link to each full-resolution original.
         Markdown previews are available only in explicitly enabled public-link mode.
@@ -527,12 +612,11 @@ def build_mcp(config: Config, generator: Generator) -> MCPServer:
 
 def build_app(config: Config, generator: Generator = core.generate) -> Starlette:
     mcp = build_mcp(config, generator)
-    # Bearer tokens are the access control. Host/Origin checks protect servers
-    # bound to localhost from DNS rebinding; this one is public by design.
+    # Authenticate tokens and validate the configured public Host / trusted browser Origins.
     app = mcp.streamable_http_app(
         stateless_http=True,
         json_response=True,
-        transport_security=TransportSecuritySettings(enable_dns_rebinding_protection=False),
+        transport_security=transport_settings(config),
     )
     from .limits import BodyLimit
     app.add_middleware(BodyLimit, limit=config.max_body_bytes)

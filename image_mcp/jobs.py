@@ -8,6 +8,7 @@ from pydantic import StrictBool, StrictStr
 
 from . import core
 from .library import access
+from .admission import Admission
 
 PROFILES = {
     "draft": dict(model=core.MODELS[1], quality="low"),
@@ -30,20 +31,27 @@ def options(profile, model, args):
 
 
 class Queue:
-    def __init__(self, build, run, validate=core.validate):
+    def __init__(self, build, run, validate=core.validate, admission=None):
         self.build = build
         self.run = run
         self.validate = validate
+        self.admission = admission or Admission(1, max_pending=8)
         self.lock = asyncio.Lock()
         self.jobs = {}
         self.tasks = set()
 
-    def submit(self, items, project, progress):
+    async def submit(self, items, project, progress):
         access(project)
         if not 1 <= len(items) <= 20 or len(self.tasks) >= 8:
             raise ValueError("use 1-20 items, up to 8 active batches")
-        for item in items:
-            self.prepare(project, item, progress, {})
+        async def preflight(abandoned):
+            for item in items:
+                if abandoned.is_set():
+                    return
+                await asyncio.to_thread(self.prepare, project, item, progress, {})
+        await self.admission.run(preflight)
+        if len(self.tasks) >= 8:
+            raise ValueError('up to 8 active batches')
         job = secrets.token_urlsafe(18)
         if len(self.jobs) >= 64:
             oldest = next(k for k, v in self.jobs.items() if v["status"] in ("failed", "completed", "cancelled"))
@@ -72,8 +80,7 @@ class Queue:
                 state["status"] = "running"
                 try:
                     access(state["project"])
-                    request = self.prepare(state["project"], item, progress, state)
-                    output = await self.run(request, state["project"], state)
+                    output = await self.run(lambda: self.prepare(state["project"], item, progress, state), state["project"], state)
                     state["results"].append(output[0].text)
                 except Exception as exc:
                     if state["status"] == "cancelled":
@@ -111,8 +118,8 @@ def job_tools(mcp, queue, router):
     @mcp.tool()
     async def queue_images(items: list[dict], project: StrictStr = "default", progress: StrictBool = False) -> str:
         """Queue 1-20 paid generate_image or edit_image arguments without project.
-        Progress supports single raster generations only. Poll get_job for preview and results."""
-        return queue.submit(items, project, progress)
+        Progress supports single raster generations only. Poll get_job for preview and results; use get_image_preview with each final original link."""
+        return await queue.submit(items, project, progress)
 
     @mcp.tool()
     async def get_job(job: str) -> str:

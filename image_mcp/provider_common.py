@@ -11,7 +11,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-from PIL import Image, UnidentifiedImageError
+from PIL import Image, ImageOps, UnidentifiedImageError
 
 from . import core
 
@@ -46,9 +46,9 @@ def _read(endpoint, headers, *, data=None, allowed_hosts, limit, timeout=core.TI
             request_id = response.headers.get("x-request-id", "") or ""
             return raw, request_id[:256] if request_id.isprintable() else ""
     except urllib.error.HTTPError as exc:
-        raise core.ImageError(f"provider request failed (HTTP {exc.code})") from exc
+        raise core.ImageError(f"provider request failed (HTTP {exc.code})", status_code=exc.code, retryable=exc.code in (429, 500, 502, 503, 504)) from None
     except (urllib.error.URLError, TimeoutError, OSError) as exc:
-        raise core.ImageError("provider request failed or timed out") from exc
+        raise core.ImageError("provider request failed or timed out", retryable=True) from None
 
 
 def _json(raw):
@@ -73,18 +73,18 @@ def post_json(endpoint, payload, headers):
     return _json(raw), request_id
 
 
-def get_json(endpoint, headers, allowed_hosts):
+def get_json(endpoint, headers, allowed_hosts, timeout=30):
     raw, request_id = _read(endpoint, headers, allowed_hosts=tuple(allowed_hosts),
-                            limit=1024**2, timeout=30)
+                            limit=1024**2, timeout=timeout)
     return _json(raw), request_id
 
 
-def get_image(endpoint, allowed_hosts):
-    raw, _ = _read(endpoint, {}, allowed_hosts=tuple(allowed_hosts), limit=core.MAX_OUTPUT_BYTES, timeout=30)
+def get_image(endpoint, allowed_hosts, timeout=30):
+    raw, _ = _read(endpoint, {}, allowed_hosts=tuple(allowed_hosts), limit=core.MAX_OUTPUT_BYTES, timeout=timeout)
     return raw
 
 
-def validate_common(request: core.ImageRequest, max_references: int) -> None:
+def validate_common(request: core.ImageRequest, max_references: int, min_reference_edge=0, min_reference_pixels=0) -> None:
     if not isinstance(request.prompt, str) or not request.prompt.strip() or len(request.prompt) > 32000:
         raise core.ImageError("prompt must contain 1-32000 characters")
     if type(request.n) is not int or not 1 <= request.n <= core.MAX_IMAGES_PER_CALL:
@@ -96,7 +96,9 @@ def validate_common(request: core.ImageRequest, max_references: int) -> None:
     if sum(len(ref.data) for ref in request.references) > core.MAX_TOTAL_REFERENCE_BYTES:
         raise core.ImageError("total reference bytes exceed 48 MiB")
     for ref in request.references:
-        native, _, _ = core._inspect(ref, "input image")
+        native, dimensions, _ = core._inspect(ref, "input image")
+        if min(dimensions) < min_reference_edge or dimensions[0] * dimensions[1] < min_reference_pixels:
+            raise core.ImageError('input image is below provider minimum dimensions')
         if core.MEDIA_TYPES.get(native.lower()) != ref.media_type:
             raise core.ImageError("reference image media type does not match actual image")
 
@@ -119,7 +121,7 @@ def decode_base64(value):
     return data
 
 
-def decode_raster(data: bytes, request: core.ImageRequest, expected=None) -> core.GeneratedImage:
+def decode_raster(data: bytes, request: core.ImageRequest, expected=None, claimed_mime=None) -> core.GeneratedImage:
     if not isinstance(data, bytes) or not data or len(data) > core.MAX_OUTPUT_BYTES:
         raise core.ImageError("provider returned missing or oversized image")
     fmt = request.output_format
@@ -130,13 +132,21 @@ def decode_raster(data: bytes, request: core.ImageRequest, expected=None) -> cor
             if (image.format not in ("PNG", "JPEG", "WEBP") or getattr(image, "n_frames", 1) != 1
                     or image.width * image.height > core.MAX_PIXELS or max(image.size) > core.MAX_EDGE):
                 raise core.ImageError("provider returned unsupported image format or dimensions")
+            if claimed_mime is not None and core.MEDIA_TYPES.get(image.format.lower()) != claimed_mime:
+                raise core.ImageError("provider image MIME declaration does not match actual image")
             image.load()
-            if request.background == "transparent" and not ("A" in image.getbands() or "transparency" in image.info):
-                raise core.ImageError("provider output has no requested alpha channel")
+            alpha = "A" in image.getbands() or "transparency" in image.info
+            alpha_min = image.convert("RGBA").getchannel("A").getextrema()[0] if alpha else 255
+            if request.background == "transparent" and alpha_min == 255:
+                raise core.ImageError("provider output is not actually transparent")
+            if request.background == "opaque" and alpha_min < 255:
+                raise core.ImageError("provider output is not actually opaque")
             if image.format != core.PIL_FORMATS[fmt]:
                 buffer = io.BytesIO()
-                alpha = "A" in image.getbands() or "transparency" in image.info
-                image.convert("RGBA" if alpha and fmt != "jpeg" else "RGB").save(buffer, format=core.PIL_FORMATS[fmt])
+                oriented = ImageOps.exif_transpose(image)
+                normalized = oriented.convert("RGBA" if alpha and fmt != "jpeg" else "RGB")
+                normalized.info.clear()
+                normalized.save(buffer, format=core.PIL_FORMATS[fmt])
                 data = buffer.getvalue()
                 if len(data) > core.MAX_OUTPUT_BYTES:
                     raise core.ImageError("converted image exceeds the size limit")

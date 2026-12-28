@@ -178,6 +178,7 @@ def _body(request: core.ImageRequest) -> tuple[dict[str, Any], tuple[int, int] |
     ratio, resolution, expected = _geometry(request)
     response_format = {
         "type": "image",
+        "delivery": "inline",
         "mime_type": "image/jpeg" if request.output_format == "jpeg" else "image/png",
     }
     if ratio is not None:
@@ -196,6 +197,48 @@ def _body(request: core.ImageRequest) -> tuple[dict[str, Any], tuple[int, int] |
         body["generation_config"] = {"thinking_level": THINKING[request.complexity]}
     return body, expected
 
+
+# Preserve only documented counters and complete, recognized modality breakdowns.
+# Never infer a partial price from malformed or unknown provider metadata.
+_USAGE_COUNTERS = (
+    "total_input_tokens", "initial_input_tokens", "total_cached_tokens",
+    "total_output_tokens", "total_tool_use_tokens", "total_thought_tokens", "total_tokens",
+)
+_USAGE_BREAKDOWNS = (
+    "input_tokens_by_modality", "output_tokens_by_modality",
+    "cached_tokens_by_modality", "tool_use_tokens_by_modality",
+)
+_MODALITIES = ("text", "image", "audio", "video", "document")
+
+
+def _valid_count(value: Any) -> bool:
+    return type(value) is int and 0 <= value <= 10**18
+
+
+def _modality_counts(rows: Any) -> dict[str, int] | None:
+    if not isinstance(rows, list) or len(rows) > len(_MODALITIES):
+        return None
+    counts: dict[str, int] = {}
+    for row in rows:
+        if not isinstance(row, dict):
+            return None
+        modality, count = row.get("modality"), row.get("tokens")
+        if (not isinstance(modality, str) or modality not in _MODALITIES
+                or modality in counts or not _valid_count(count)):
+            return None
+        counts[modality] = count
+    return counts
+
+
+def _usage(value: Any) -> dict[str, Any]:
+    if not isinstance(value, dict):
+        return {}
+    result = {key: value[key] for key in _USAGE_COUNTERS if _valid_count(value.get(key))}
+    for key in _USAGE_BREAKDOWNS:
+        counts = _modality_counts(value.get(key))
+        if counts is not None:
+            result[key] = counts
+    return result
 
 def _output_image(payload: dict[str, Any]) -> dict[str, Any]:
     if payload.get("status") != "completed" or not isinstance(payload.get("steps"), list):
@@ -223,16 +266,21 @@ def generate(api_key: str, request: core.ImageRequest) -> core.Generation:
         body,
         {"x-goog-api-key": api_key, "Api-Revision": API_REVISION},
     )
-    output = _output_image(payload)
-    mime = output.get("mime_type")
-    data = common.decode_base64(output.get("data"))
-    if mime not in ("image/png", "image/jpeg") or _raster_mime(data) != mime:
-        raise core.ImageError("Gemini returned an invalid image MIME type")
-    image = common.decode_raster(data, request, expected)
-    usage = payload.get("usage")
+    usage = _usage(payload.get("usage"))
+    try:
+        output = _output_image(payload)
+        mime = output.get("mime_type")
+        data = common.decode_base64(output.get("data"))
+        actual_mime = _raster_mime(data)
+        if (actual_mime not in ("image/png", "image/jpeg")
+                or ("mime_type" in output and mime != actual_mime)):
+            raise core.ImageError("Gemini returned an invalid image MIME type")
+        image = common.decode_raster(data, request, expected)
+    except core.ImageError as exc:
+        raise core.ImageError(str(exc), usage=usage) from exc
     interaction_id = payload.get("id")
     return core.Generation(
         images=(image,),
         request_id=interaction_id if isinstance(interaction_id, str) and interaction_id.isprintable() and len(interaction_id) <= 256 else request_id,
-        usage=common.safe_usage(usage),
+        usage=usage,
     )

@@ -137,26 +137,26 @@ class Ledger:
         return dict(month=month(), used=used, limit=self.limit, remaining=max(0, self.limit-used))
 
     def usage(self, project):
+        # One grouped SELECT gives a single SQLite snapshot. Derive totals from
+        # those same rows so concurrent reservation/settlement cannot skew them.
         with self.db() as db:
-            row = db.execute("""
-                SELECT count(*) calls, coalesce(sum(units),0) attempted_images,
-                coalesce(sum(cost),0) estimated_usd, count(*)-count(cost) unpriced_calls
-                FROM events WHERE units>0 AND created LIKE ? AND project=?""", (month()+"%", project)).fetchone()
-            totals = dict(row)
-            if totals['calls'] and totals['calls'] == totals['unpriced_calls']:
-                totals['estimated_usd'] = None
             grouped = db.execute("""
                 SELECT coalesce(json_extract(settings,'$.provider'),'openai') provider,
                        count(*) calls, coalesce(sum(units),0) attempted_images,
                        coalesce(sum(cost),0) estimated_usd, count(*)-count(cost) unpriced_calls
                 FROM events WHERE units>0 AND created LIKE ? AND project=? GROUP BY provider
                 """, (month()+"%", project)).fetchall()
-            totals["by_provider"] = {record["provider"]: {key: record[key] for key in record.keys() if key != "provider"}
-                                     for record in grouped}
-            for group in totals["by_provider"].values():
-                if group['calls'] == group['unpriced_calls']:
-                    group['estimated_usd'] = None
-            return totals
+        by_provider = {record["provider"]: {key: record[key] for key in record.keys() if key != "provider"}
+                       for record in grouped}
+        totals = {key: sum(group[key] for group in by_provider.values())
+                  for key in ("calls", "attempted_images", "estimated_usd", "unpriced_calls")}
+        if totals["calls"] and totals["calls"] == totals["unpriced_calls"]:
+            totals["estimated_usd"] = None
+        for group in by_provider.values():
+            if group["calls"] == group["unpriced_calls"]:
+                group["estimated_usd"] = None
+        totals["by_provider"] = by_provider
+        return totals
 
     def history(self, project, limit, offset):
         with self.db() as db:
