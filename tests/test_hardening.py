@@ -1,0 +1,184 @@
+"""Regression contracts for the public release; synthetic data only."""
+import base64
+import hashlib
+import json
+from pathlib import Path
+from urllib.parse import urlparse
+
+import pytest
+
+from image_mcp import app, core, ledger, oauth
+from test_app import BASE, PASSWORD, FakeGenerator, bearer, call, initialize, links, make_client, make_config, ok, sign_in
+from test_core import b64, gif_bytes, image_bytes, request
+from test_release import invoke
+
+
+@pytest.mark.parametrize("bad", [{"n": True}, {"n": 1.0}, {"prompt": "x"*32001}])
+def test_bad_calls_never_reserve_or_dispatch(tmp_path, bad):
+    fake = FakeGenerator()
+    with make_client(make_config(tmp_path), fake) as client:
+        for tool, args in [
+            ("generate_image", dict(prompt="test", **{k: v for k,v in bad.items() if k != "prompt"}) | bad),
+            ("queue_images", {"items": [{"prompt": "test"} | bad]}),
+        ]:
+            assert call(client, args, bearer(PASSWORD), tool).json()["result"]["isError"]
+        assert json.loads(invoke(client, "get_budget"))["used"] == 0
+    assert not fake.calls
+
+
+def test_canonical_dimension_wire():
+    for value, expected in [("  AUTO ", "auto"), (" 1024 X1024 ", "1024x1024")]:
+        req = request(size=value)
+        core.validate(req)
+        assert core.generation_body(req)["size"] == expected
+
+
+def test_invalid_reference_format():
+    ref = core.Reference(gif_bytes(32, 32, 2), "animation.gif", "image/gif")
+    with pytest.raises(core.ImageError):
+        core.validate(request(references=(ref,)))
+
+
+@pytest.mark.parametrize("output,data,options", [
+    ("svg", b"<?xml version='1.0'?><svg", {}),
+    ("svg", b'<svg xmlns="http://www.w3.org/2000/svg"><script/></svg>', {}),
+    ("gif", gif_bytes(32, 32, 2), {"frame_count": 4}),
+    ("png", image_bytes(32, 32), {"background": "transparent"}),
+])
+def test_output_contract(output, data, options):
+    with pytest.raises(core.ImageError):
+        core.decode_images({"data": [{"b64_json": b64(data)}]}, request(output_format=output, **options), None)
+
+
+def test_refresh_reuse_revokes_family_not_other_grants(tmp_path):
+    cfg = make_config(tmp_path)
+    fake = FakeGenerator()
+    with make_client(cfg, fake) as client:
+        grant = sign_in(client)
+        other = sign_in(client)
+        form = {
+            "grant_type": "refresh_token",
+            "refresh_token": grant["refresh_token"],
+            "client_id": grant["client"]["client_id"],
+            "client_secret": grant["client"]["client_secret"],
+        }
+        fresh = client.post("/token", data=form).json()
+    with make_client(cfg, fake) as client:
+        assert client.post("/token", data=form).status_code == 400
+        assert initialize(client, bearer(fresh["access_token"])).status_code == 401
+        assert initialize(client, bearer(other["access_token"])).status_code == 200
+        assert client.post("/token", data=form | {"refresh_token": fresh["refresh_token"]}).status_code == 400
+
+
+def test_failed_batch_has_no_files(tmp_path, monkeypatch):
+    cfg = make_config(tmp_path)
+    original = app.save_image
+    saved = []
+    def fail_second(directory, image, preview):
+        if saved:
+            raise OSError("synthetic delivery error")
+        result = original(directory, image, preview)
+        saved.append(result)
+        return result
+    monkeypatch.setattr(app, "save_image", fail_second)
+    with make_client(cfg, FakeGenerator()) as client:
+        assert call(client, {"prompt": "test", "n": 2}, bearer(PASSWORD)).json()["result"]["isError"]
+        assert list(cfg.image_dir.glob("*")) == []
+        assert json.loads(invoke(client, "get_budget"))["used"] == 2
+
+
+def test_previous_month_and_free_uploads_do_not_inflate_current_usage(tmp_path):
+    accounting = ledger.Ledger(tmp_path, 5)
+    previous, _ = accounting.reserve("one", 4, {})
+    with accounting.db() as db:
+        db.execute("UPDATE events SET created='2000-01-01 00:00:00' WHERE id=?", (previous,))
+    upload, _ = accounting.reserve("one", 0, {"upload": True})
+    accounting.finish(upload, {})
+    assert accounting.budget()["used"] == 0
+    assert accounting.usage("one")["calls"] == 0
+    accounting.reserve("one", 2, {})
+    assert accounting.budget()["remaining"] == 3
+    assert accounting.usage("one")["calls"] == 1
+
+
+@pytest.mark.parametrize("model", core.MODELS)
+def test_current_tariffs_all_models(model):
+    assert ledger.estimate(model, {"input_tokens_details": {"text_tokens": 1_000_000, "image_tokens": 1_000_000},
+                                   "output_tokens": 1_000_000}) == 43
+
+
+def test_links_are_private_by_default(tmp_path, monkeypatch):
+    secret = "project-key-" * 5
+    monkeypatch.setenv("PROJECT_KEY_HASHES", json.dumps({"demo": hashlib.sha256(secret.encode()).hexdigest()}))
+    cfg = make_config(tmp_path)
+    with make_client(cfg, FakeGenerator()) as client:
+        url, = links(ok(call(client, {"prompt": "test", "project": "demo"}, bearer(PASSWORD))))
+        path = urlparse(url).path
+        assert client.get(path).status_code == 404
+        assert client.get(path, headers=bearer(secret)).status_code == 200
+        assert client.get(path, headers=bearer(PASSWORD)).headers["cache-control"] == "private, no-store"
+
+
+def test_legacy_public_links_explicit_opt_in(tmp_path):
+    from dataclasses import replace
+    cfg = replace(make_config(tmp_path), public_links=True)
+    with make_client(cfg, FakeGenerator()) as client:
+        url, = links(ok(call(client, {"prompt": "test"}, bearer(PASSWORD))))
+        response = client.get(urlparse(url).path)
+        assert response.status_code == 200
+        assert response.headers["cache-control"] == "private, no-store"
+
+
+def test_storage_cap_does_not_leave_partial_images(tmp_path):
+    from dataclasses import replace
+    cfg = replace(make_config(tmp_path), storage_limit_bytes=500)
+    with make_client(cfg, FakeGenerator()) as client:
+        assert call(client, {"prompt": "test"}, bearer(PASSWORD)).json()["result"]["isError"]
+        assert not list(cfg.image_dir.glob("*"))
+        assert json.loads(invoke(client, "get_budget"))["used"] == 1
+
+
+def test_body_limit_is_enforced_before_rpc(tmp_path):
+    from dataclasses import replace
+    cfg = replace(make_config(tmp_path), max_body_bytes=512)
+    with make_client(cfg, FakeGenerator()) as client:
+        result = client.post("/mcp", headers=bearer(PASSWORD), content="x" * 513)
+        assert result.status_code == 413
+
+
+def test_interrupted_attempt_remains_charged(tmp_path):
+    book = ledger.Ledger(tmp_path, 5)
+    book.reserve("one", 2, {})
+    book.recover()
+    assert book.history("one", 1, 0)[0]["status"] == "interrupted"
+    assert book.budget()["remaining"] == 3
+
+def test_pending_recovery_preserves_legacy_and_committed(tmp_path):
+    cfg = make_config(tmp_path)
+    book = ledger.Ledger(cfg.data_dir, 5)
+    image = core.GeneratedImage(image_bytes(32, 32), "png", 32, 32)
+    orphan = app.save_image(cfg.image_dir, image, None)
+    committed = app.save_image(cfg.image_dir, image, None)
+    unrelated = cfg.image_dir / "legacy.png"
+    unrelated.write_bytes(image.data)
+    event, _ = book.reserve("one", 0, {})
+    book.finish(event, {}, [committed + ".png"])
+    app.recover_pending(cfg.image_dir, book)
+    assert not (cfg.image_dir / (orphan + ".png")).exists()
+    assert (cfg.image_dir / (committed + ".png")).exists()
+    assert unrelated.exists()
+    assert not list(cfg.image_dir.glob(".pending-*"))
+
+
+def test_database_finish_failure_discards_uncommitted_files(tmp_path, monkeypatch):
+    cfg = make_config(tmp_path)
+    original = ledger.Ledger.finish
+    def fail_commit(self, event, result, names=(), cost=None, status="done"):
+        if names:
+            raise OSError("synthetic database failure before commit")
+        return original(self, event, result, names, cost, status)
+    monkeypatch.setattr(ledger.Ledger, "finish", fail_commit)
+    with make_client(cfg, FakeGenerator()) as client:
+        assert call(client, {"prompt": "test"}, bearer(PASSWORD)).json()["result"]["isError"]
+        assert not list(cfg.image_dir.glob("*"))
+        assert json.loads(invoke(client, "get_budget"))["used"] == 1

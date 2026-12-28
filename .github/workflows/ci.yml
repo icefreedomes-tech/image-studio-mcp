@@ -1,0 +1,56 @@
+name: CI
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  tests:
+    name: Python 3.12 (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    env:
+      OPENAI_API_KEY: sk-synthetic-ci
+      IMAGE_MCP_TOKEN: synthetic-ci-token-not-for-production
+      PROJECT_KEY_HASHES: '{}'
+      PYTHONDONTWRITEBYTECODE: '1'
+      PYTEST_DISABLE_PLUGIN_AUTOLOAD: '1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+      - run: python -m pip install -r requirements-dev.txt
+      - run: python -m pip check
+      - run: python -m pytest -q -p no:cacheprovider
+  dependency-audit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+      - run: python -m pip install -r requirements.txt
+      - run: python -m pip freeze > runtime-requirements.txt
+      - run: python -m pip install pip-audit
+      # Pillow 13.0.0 advisory CVE-2026-137940 concerns ImageMath integer arithmetic.
+      # This service neither imports nor calls ImageMath; revisit this exception on each update.
+      - run: python -m pip_audit --no-deps --disable-pip -r runtime-requirements.txt --ignore-vuln CVE-2026-137940
+  docker-build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: docker build -t image-mcp:ci .
+      - run: docker run --rm --network none -e OPENAI_API_KEY=sk-synthetic-ci -e IMAGE_MCP_TOKEN=synthetic-ci-token-not-for-production -e DATA_DIR=/tmp/image-mcp-ci image-mcp:ci python -c "from image_mcp.app import Config, build_app; build_app(Config.from_env()); print('build_app ok')"

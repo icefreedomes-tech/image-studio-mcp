@@ -1,0 +1,14 @@
+.venv/
+__pycache__/
+.pytest_cache/
+.env
+images/
+data/
+.env.*
+!.env.example
+worklog/
+oauth-state.json
+revoked-keys.json
+*.sqlite3
+*.sqlite3-wal
+*.sqlite3-shm

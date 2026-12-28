@@ -1,0 +1,122 @@
+"""Bounded in-process jobs. No automatic replay after a crash."""
+import asyncio
+import base64
+import json
+import secrets
+from dataclasses import replace
+from pydantic import StrictBool, StrictStr
+
+from . import core
+from .library import access
+
+PROFILES = {
+    "draft": dict(model=core.MODELS[1], quality="low"),
+    "premium": dict(model=core.MODELS[0], quality="max"),
+    "product_studio": dict(size="1024x1024", quality="high", complexity="low"),
+    "product_interior": dict(size="1536x1024", quality="high", complexity="medium"),
+    "social_media": dict(size="1088x1360", quality="medium", output_format="jpeg"),
+    "advertising": dict(size="1920x1088", quality="high"),
+    "infographic": dict(size="1024x1536", quality="high", complexity="high"),
+}
+
+
+def options(profile, model, args):
+    if profile and profile not in PROFILES:
+        raise ValueError("unknown profile")
+    chosen = dict(PROFILES.get(profile, {}))
+    chosen.update({k: v for k, v in args.items() if v is not None})
+    chosen.setdefault("model", model)
+    return chosen
+
+
+class Queue:
+    def __init__(self, build, run):
+        self.build = build
+        self.run = run
+        self.lock = asyncio.Lock()
+        self.jobs = {}
+        self.tasks = set()
+
+    def submit(self, items, project, progress):
+        access(project)
+        if not 1 <= len(items) <= 20 or len(self.tasks) >= 8:
+            raise ValueError("use 1-20 items, up to 8 active batches")
+        for item in items:
+            self.prepare(project, item, progress, {})
+        job = secrets.token_urlsafe(18)
+        if len(self.jobs) >= 64:
+            oldest = next(k for k, v in self.jobs.items() if v["status"] in ("failed", "completed", "cancelled"))
+            del self.jobs[oldest]
+        state = self.jobs[job] = dict(project=project, status="queued", results=[], total=len(items))
+        task = asyncio.create_task(self.process(state, items, progress))
+        self.tasks.add(task)
+        task.add_done_callback(self.tasks.discard)
+        return job
+
+    def prepare(self, project, item, progress, state):
+        req = self.build(project=project, **item)
+        if progress:
+            def preview(data):
+                image = core.decode_images({"data": [{"b64_json": data}]}, replace(req, background=None), None)[0]
+                state["partial_jpeg"] = base64.b64encode(core.make_preview(image)).decode()
+            req = replace(req, progress=preview)
+        core.validate(req)
+        return req
+
+    async def process(self, state, items, progress):
+        async with self.lock:
+            for item in items:
+                if state["status"] == "cancelled":
+                    return
+                state["status"] = "running"
+                try:
+                    access(state["project"])
+                    request = self.prepare(state["project"], item, progress, state)
+                    output = await self.run(request, state["project"], state)
+                    state["results"].append(output[0].text)
+                except Exception as exc:
+                    if state["status"] == "cancelled":
+                        return
+                    state["status"] = "failed"
+                    state["reason"] = str(exc) if isinstance(exc, (ValueError, core.ImageError)) else "Check history"
+                    return
+                finally:
+                    state.pop("partial_jpeg", None)
+            if state["status"] != "cancelled":
+                state["status"] = "completed"
+
+    def lookup(self, job):
+        state = self.jobs[job]
+        access(state["project"])
+        return state
+
+
+def job_tools(mcp, queue):
+    @mcp.tool()
+    def list_profiles() -> str:
+        """Show available presets. Explicit arguments override presets."""
+        return json.dumps(PROFILES)
+
+    @mcp.tool()
+    def list_models() -> str:
+        """Supported models. Account availability depends on OpenAI permissions."""
+        return json.dumps(core.MODELS)
+
+    @mcp.tool()
+    async def queue_images(items: list[dict], project: StrictStr = "default", progress: StrictBool = False) -> str:
+        """Queue 1-20 paid generate_image or edit_image arguments without project.
+        Progress supports single raster generations only. Poll get_job for preview and results."""
+        return queue.submit(items, project, progress)
+
+    @mcp.tool()
+    async def get_job(job: str) -> str:
+        """Inspect status, latest partial_jpeg (base64) and result links."""
+        return json.dumps(queue.lookup(job))
+
+    @mcp.tool()
+    async def cancel_job(job: str) -> str:
+        """Stop after the current request. Already sent calls still count."""
+        state = queue.lookup(job)
+        if state["status"] in ("running", "queued"):
+            state["status"] = "cancelled"
+        return state["status"]

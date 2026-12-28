@@ -1,0 +1,412 @@
+# GPT Image MCP
+
+**Your image workspace, available from any compatible AI agent.**
+
+GPT Image MCP is a self-hosted MCP server for generating and editing images with OpenAI's Images API. Bring the same project library, reference images, repeatable rendering presets and usage controls to your coding assistant or automation workflow.
+
+![Python 3.12](https://img.shields.io/badge/Python-3.12-3776AB?style=flat-square&logo=python&logoColor=white)
+![MCP](https://img.shields.io/badge/MCP-Streamable_HTTP-20232A?style=flat-square)
+![SQLite](https://img.shields.io/badge/SQLite-003B57?style=flat-square&logo=sqlite&logoColor=white)
+![Docker](https://img.shields.io/badge/Docker-2496ED?style=flat-square&logo=docker&logoColor=white)
+![Railway](https://img.shields.io/badge/Railway-131C27?style=flat-square&logo=railway&logoColor=white)
+
+[Why GPT Image MCP](#why-gpt-image-mcp) · [Quick start](#quick-start) · [Connect](#connect) · [Examples](#examples) · [Tools](#tools) · [Run locally](#run-locally) · [Configuration](#configuration) · [Railway](#railway) · [Troubleshooting](#troubleshooting)
+
+## Why GPT Image MCP?
+
+An image API is useful for a single generation. A reusable creative workflow needs more: a place to keep source photographs and outputs, a way to reuse settings, a way to edit pictures without starting over, and visibility into the attempts and costs made by different agents.
+
+GPT Image MCP brings those capabilities into one service:
+
+| Capability | Practical benefit |
+| --- | --- |
+| **Shared project library** | Continue a design in another compatible MCP client without losing the source images, original outputs, prompts or settings. |
+| **Project-scoped access** | Give an agent a key for a specific project instead of distributing your OpenAI API key. The owner retains cross-project access. |
+| **Generate and edit** | Start with text or bring your own reference images. Apply masks or transparent markups to guide a targeted edit. |
+| **Repeatable presets** | Use draft, premium, product photography, lifestyle, advertising, social media and infographic profiles, and override individual settings when needed. |
+| **Batch workflows** | Queue variations, check progress and retrieve finished results. Cancel unsent work rather than manually issuing every request. |
+| **Originals and previews** | Keep the full-resolution image for publication or production and use compact JPEG previews for review. |
+| **Usage visibility** | Set a shared monthly image-attempt allowance and examine usage, estimated cost and history by project. Failed attempts remain counted. |
+| **Self-hosting** | Run your own service and keep the provider key, configuration and saved artifacts under your control. |
+
+Use it with MCP-compatible clients that support Streamable HTTP and the relevant authentication flow. Examples include coding agents such as Claude Code and Cursor. It is also suitable for catalog production, design systems, editorial imagery, social content and scripted creative workflows. Check your client's support for remote MCP, binary content and authentication.
+
+GPT Image MCP is an independent integration, not an official OpenAI product. It uses your own OpenAI API account and paid API usage is billed separately from a ChatGPT subscription. It is not a free image generation service or a public shared API key. It is designed for one owner's private deployment across multiple projects, not a multi-tenant SaaS.
+
+## About the project
+
+GPT Image MCP lets a designer create a draft, edit it with reference photos and retrieve the original later from another client. Each project has its own prompts, files and usage history. The owner can work across projects.
+
+| Before you start | What to know |
+| --- | --- |
+| Cost | Generation and editing spend OpenAI credits. The default allowance is 900 image attempts per UTC month across all projects, not a dollar cap. |
+| Privacy | Images require authorization by default. References and prompts are sent to the OpenAI API to perform the requested operation. Review provider and client data policies before using confidential material. |
+| Persistence | Images, accounting and sign-ins live on disk. Waiting jobs and partial previews live in memory. |
+
+## Quick start
+
+**You need:** Git, Docker (or Python 3.12), an OpenAI API account with access to a supported GPT Image model, and a compatible MCP client. API usage is billed separately. Some OpenAI organizations need [verification](https://developers.openai.com/api/docs/guides/image-generation) before image generation works.
+
+1. Download the repository:
+
+   ```bash
+   git clone https://github.com/icefreedomes-tech/gpt-image-mcp.git
+   cd gpt-image-mcp
+   ```
+
+2. Copy `.env.example` to `.env` (PowerShell: `Copy-Item .env.example .env`; bash: `cp .env.example .env`). In a private editor, set `OPENAI_API_KEY` and a unique, random `IMAGE_MCP_TOKEN` of at least 32 characters. Generate a password locally with `python -c "import secrets; print(secrets.token_urlsafe(32))"` if Python is installed. Never commit `.env`.
+3. Follow [Docker](#docker) for the easiest local setup, or [Run locally](#run-locally) for Python. For a remote agent, deploy to your own HTTPS host or [Railway](#railway).
+4. Check `GET /health`, then follow [Connect](#connect). Ask your agent to run `list_models`, `list_profiles`, and `get_budget`; these calls do not generate paid images.
+5. Start with one draft image, review the result, then use an existing image reference to edit it or queue variations.
+
+> A deployment is a private workspace for its owner and authorized projects, not a publicly shared service. Every user runs their own instance and supplies their own OpenAI key. Localhost is accessible only to clients on the same machine; cloud clients need a reachable HTTPS endpoint.
+
+## Connect
+
+Deploy your own instance first, then add a remote **Streamable HTTP** server to your MCP client.
+
+| Field | Value |
+| --- | --- |
+| Name | `GPT Image MCP` |
+| Server URL | `https://your-image-mcp.example/mcp` |
+| Owner sign-in | Choose OAuth and enter the connector password on the server's login page. |
+| Project client | Set `Authorization: Bearer <project-secret>` in the client's private header settings. |
+
+Keep the OpenAI API key on the server. Never paste credentials into prompts or URLs. A self-hosted instance uses its own public origin followed by `/mcp`. Image originals and previews are private by default. Fetch them with the same authorized Bearer credential or using a compatible authenticated client. The MCP response includes a raster preview. If a chat client cannot display an authenticated URL, use the returned preview content rather than exposing the library.
+
+**Check the connection without spending credits.** Ask the client to call `list_models`, `list_profiles` and `get_budget`. The first two show what this server supports. OpenAI account permissions still apply. The last reports the shared allowance, including remaining attempts.
+
+### Client setup examples
+
+Replace `https://your-image-mcp.example/mcp` with your own deployed endpoint. For a local client on the same machine, use `http://127.0.0.1:8000/mcp`.
+
+**Claude Code** ([official MCP guide](https://code.claude.com/docs/en/mcp)):
+
+```bash
+claude mcp add --transport http --scope user gpt-image-mcp https://your-image-mcp.example/mcp
+```
+
+Open Claude Code, run `/mcp`, select the server and authenticate as the owner. For a shared project key, follow the client's private credential configuration instead of committing authorization headers.
+
+**Codex CLI** ([official MCP guide](https://developers.openai.com/codex/mcp)):
+
+```bash
+codex mcp add gpt-image-mcp --url https://your-image-mcp.example/mcp
+codex mcp login gpt-image-mcp
+```
+
+Follow the authorization prompt, then reload the session if required and verify tool discovery. A project-scoped bearer token can be supplied through the client's supported environment-variable option instead of OAuth.
+
+**Cursor** ([official MCP guide](https://cursor.com/guides/coding-agent-mcp)): add a remote HTTP MCP entry to your user MCP configuration, for example:
+
+```json
+{
+  "mcpServers": {
+    "gpt-image-mcp": {
+      "url": "https://your-image-mcp.example/mcp"
+    }
+  }
+}
+```
+
+Follow the client's authorization prompt. Merge the entry into your existing configuration; do not overwrite unrelated servers.
+
+Other MCP clients can connect if they support Streamable HTTP, the authentication method and the tool responses used here. These are configuration examples based on the client documentation, not a claim that every client or account tier has been tested. Client permissions and preview/download support vary; native image generation may be a simpler option for one-off requests.
+
+## Examples
+
+The JSON blocks contain tool arguments. Use the same `project` throughout a workflow. Replace placeholders with values from the preceding tool.
+
+### Create a draft
+
+Call `generate_image` once. The result includes a full-size link and a JPEG preview for raster formats. SVG has an original link only. The client must have access to retrieve the original.
+
+```json
+{
+  "project": "catalog",
+  "profile": "draft",
+  "prompt": "A woven armchair in a sunlit reading corner, warm plaster walls, full chair visible."
+}
+```
+
+### Edit a product photograph
+
+1. Call `upload_image` with `project` set to `catalog` and `data` set to the raw base64 of the photograph. Omit the data URL prefix.
+2. Upload a transparent PNG overlay of the same dimensions to the same project. Draw on it to indicate the area to change.
+3. Call `edit_image` with both returned links.
+
+```json
+{
+  "project": "catalog",
+  "images": ["<original-photo-url>"],
+  "markup": "<overlay-url>",
+  "profile": "product_interior",
+  "prompt": "Replace the marked wall with warm ivory plaster. Preserve the chair, weave and floor contact."
+}
+```
+
+Compare the result with the original before publishing. A profile controls rendering settings. It cannot guarantee exact product geometry.
+
+### Queue two variations
+
+Call `queue_images`. This example requests two paid images. The project belongs on the batch, outside `items`.
+
+```json
+{
+  "project": "catalog",
+  "progress": true,
+  "items": [
+    {"profile": "draft", "prompt": "A shaded terrace at sunrise."},
+    {"profile": "draft", "prompt": "The same type of terrace in soft evening light."}
+  ]
+}
+```
+
+Pass the returned ID as `job` to `get_job` or `cancel_job`. With progress enabled, poll for `partial_jpeg`, a base64 preview. The provider may send up to three previews for a single new PNG, JPEG or WebP. Edits and multi-image items require progress off.
+
+## Tools
+
+| Tool | Inputs and result |
+| --- | --- |
+| `list_models` | List the four model names accepted by the server. |
+| `list_profiles` | Inspect the seven presets and their exact settings. |
+| `generate_image` | Supply a required `prompt` of up to 32,000 characters and optional rendering settings. |
+| `upload_image` | Import a still PNG, JPEG or WebP as `data`. Returns an original link. |
+| `edit_image` | Supply `prompt`, `images` and optionally `mask` or `markup`. |
+| `queue_images` | Submit 1-20 generation or edit items. Returns a job ID. |
+| `get_job` | Read status, available preview and finished results by `job`. |
+| `cancel_job` | Skip unsent work for a `job`. In-flight requests can still complete. |
+| `get_history` | Read recent prompts, settings, outcomes and links. Default `limit` is 10, maximum 50. Use `offset` for more. |
+| `get_image_info` | Look up an original by `image` URL or filename. Returns settings, usage when available and file size. |
+| `get_storage` | Count originals and bytes including previews. The owner also sees free disk space. |
+| `delete_image` | Remove one original and preview using `image` and `confirm=true`. History remains. |
+| `get_usage` | Read project calls, attempted images, estimated USD and unpriced calls this UTC month. |
+| `get_budget` | Read the shared monthly limit, used units and remaining units. |
+| `revoke_sessions` | Owner only. Sign out all OAuth clients with `confirm=true`. |
+| `revoke_project_keys` | Owner only. Disable the specified project's bearer key with `confirm=true`. |
+
+Only delete files or revoke access after explicit confirmation. Clients may retain copies they already downloaded.
+
+### Profiles
+
+Explicit arguments override profile settings. Other fields use server or provider defaults.
+
+| Profile | Model or size | Quality | Other settings |
+| --- | --- | --- | --- |
+| `draft` | 2.6 Flare | low | |
+| `premium` | 2.6 Sunburst | max | |
+| `product_studio` | 1024x1024 | high | Low complexity |
+| `product_interior` | 1536x1024 | high | Medium complexity |
+| `social_media` | 1088x1360 | medium | JPEG |
+| `advertising` | 1920x1088 | high | |
+| `infographic` | 1024x1536 | high | High complexity |
+
+### Rendering options
+
+| Option | Values |
+| --- | --- |
+| `model` | `gpt-image-2.6-sunburst` (default), `gpt-image-2.6-flare`, `gpt-image-2.5-sunburst`, `gpt-image-2.5-flare` |
+| `size` | `auto` (default) or `WIDTHxHEIGHT`: sides divisible by 16, longest side ≤ 3840, aspect 1:3-3:1, 655,360-8,294,400 pixels (above 2560x1440 is experimental) |
+| `quality` | `low`, `medium`, `high`, `xhigh`, `max`, `auto` |
+| `complexity` | `low`, `medium`, `high` (2.6 models) |
+| `background` | `transparent` (png/webp only), `opaque`, `auto` |
+| `output_format` | `png` (default), `jpeg`, `webp`, `gif` (animated), `svg` (vector, n=1) |
+| `output_compression` | 0-100, jpeg/webp only |
+| `moderation` | `auto`, `low` |
+| `n` | 1-10 images per call |
+| `frame_count`, `frame_duration_ms` | gif only: 2-16 frames, 20-2000 ms per frame |
+
+Uploads are limited to 12 MiB before and after normalization and 16 megapixels. The server re-encodes each upload, corrects orientation and strips metadata. Retain the source separately.
+
+For edits, supply 1-16 still PNG, JPEG or WebP links or filenames from the same project (12 MiB per reference, 48 MiB total). The first is the target and the rest are references. External URLs are never fetched. An alpha mask must match the first image's size and format. Transparent areas mark what to change. A markup overlay must be a matching PNG with transparency. Choose one method. GIF output excludes masks and SVG output is generation-only.
+
+## How it works
+
+```mermaid
+flowchart LR
+    Client[MCP client] -->|OAuth or Bearer| Server[GPT Image MCP]
+    Server -->|Reserve attempts| Ledger[(SQLite)]
+    Server -->|Generate or edit| API[OpenAI Images API]
+    API -->|Image data and usage| Server
+    Server -->|Originals and previews| Volume[Persistent volume]
+    Server -->|Links and previews| Client
+```
+
+| Component | Responsibility |
+| --- | --- |
+| [app.py](image_mcp/app.py) | Python MCP SDK, Starlette routes and Uvicorn. Authenticates calls, checks project access and coordinates work. |
+| [core.py](image_mcp/core.py) | Validates requests, calls the Images API with Python's HTTP library and uses Pillow for raster checks and previews. |
+| [oauth.py](image_mcp/oauth.py) | Registers clients, issues and rotates tokens, checks bearer credentials and revokes sessions. |
+| [library.py](image_mcp/library.py) | Imports files and exposes project history, storage and access controls. |
+| [ledger.py](image_mcp/ledger.py) | Records attempts, file ownership, settings and costs in SQLite. |
+| [jobs.py](image_mcp/jobs.py) | Resolves profiles and runs batches using asyncio. |
+| [tests](tests) | pytest and HTTP test clients exercise the service with synthetic images and a fake provider. |
+
+Runtime versions and resolved runtime dependencies are pinned in [requirements.txt](requirements.txt) and [constraints.txt](constraints.txt). Test dependencies live in [requirements-dev.txt](requirements-dev.txt). The Docker base image is pinned to a digest.
+
+## Run locally
+
+Use Python 3.12 and Windows PowerShell. Start in the repository root. You can run the tests without credentials or paid API calls.
+
+```powershell
+py -3.12 -m venv .venv
+```
+
+```powershell
+.\.venv\Scripts\python.exe -m pip install -r requirements-dev.txt
+```
+
+```powershell
+.\.venv\Scripts\python.exe -m pytest -q
+```
+
+For a live local server, check that Git ignores `.env` and create it only if absent.
+
+```powershell
+git check-ignore -v .env
+if ($LASTEXITCODE -eq 0 -and -not (Test-Path -LiteralPath .env)) {
+    Copy-Item -LiteralPath .env.example -Destination .env
+}
+```
+
+Fill in the two required values in your private editor. Use one unquoted `NAME=value` per line. The application reads process variables. This PowerShell block loads the template's simple format into the current session and binds the server to loopback.
+
+```powershell
+foreach ($line in Get-Content -LiteralPath .env -Encoding UTF8) {
+    if ($line -match '^([A-Z][A-Z0-9_]*)=(.*)$') {
+        [Environment]::SetEnvironmentVariable($Matches[1], $Matches[2], 'Process')
+    }
+}
+$env:HOST = '127.0.0.1'
+$env:PORT = '8000'
+$env:PUBLIC_BASE_URL = 'http://127.0.0.1:8000'
+.\.venv\Scripts\python.exe -m image_mcp.app
+```
+
+From another PowerShell window, check for `ok`.
+
+```powershell
+Invoke-RestMethod -Uri 'http://127.0.0.1:8000/health'
+```
+
+Connect a local MCP client to `http://127.0.0.1:8000/mcp`. Close the server shell when finished to clear its process variables.
+
+### Linux and macOS
+
+Use Python 3.12 from the repository root.
+
+```bash
+python3.12 -m venv .venv
+.venv/bin/python -m pip install -r requirements-dev.txt
+.venv/bin/python -m pytest -q
+```
+
+Copy `.env.example` to `.env` if it does not exist, fill in both required values in a private editor, and use the same simple `NAME=value` format as above. Load only assignment lines as literal values (no shell evaluation):
+
+```bash
+while IFS= read -r line || [ -n "$line" ]; do
+  case "$line" in
+    [A-Z]*=*) export "$line" ;;
+  esac
+done < .env
+HOST=127.0.0.1 PORT=8000 PUBLIC_BASE_URL=http://127.0.0.1:8000 .venv/bin/python -m image_mcp.app
+```
+
+In another terminal, run `curl -fsS http://127.0.0.1:8000/health`. Connect to `http://127.0.0.1:8000/mcp` from a local client. Close the server shell when finished.
+
+### Docker
+
+Build from this checkout, create your own private `.env` from the example, and use a named volume for persistent files. The example binds the service to your local machine only. In PowerShell, either run the `docker run` command on one line (without the backslashes) or replace each line-continuation backslash with a PowerShell backtick.
+
+```bash
+docker build -t image-mcp:local .
+docker volume create image-mcp-data
+docker run --rm --name image-mcp --env-file .env \
+  -e HOST=0.0.0.0 -e PORT=8000 -e DATA_DIR=/data \
+  -e PUBLIC_BASE_URL=http://127.0.0.1:8000 \
+  -p 127.0.0.1:8000:8000 -v image-mcp-data:/data image-mcp:local
+```
+
+For remote clients, use an HTTPS origin you control. Do not expose the container directly on an untrusted network. Never share your owner password, project secrets or OpenAI key in chat or source control. The container runs as non-root UID/GID 10001. A pre-existing volume must be writable by that user. Back up your private data and verify the volume permissions before migrating an existing deployment. Never change permissions on unrelated host directories.
+
+## Configuration
+
+Use [.env.example](.env.example) locally or the service's **Variables** tab on Railway. Never commit or upload the local file.
+
+| Variable | Required or default | Purpose |
+| --- | --- | --- |
+| `IMAGE_MCP_TOKEN` | Required | Random owner password of at least 32 characters. Also accepted as the owner bearer credential. |
+| `OPENAI_API_KEY` | Required | Server-side key for the OpenAI project that pays for requests. |
+| `IMAGE_MODEL` | `gpt-image-2.6-sunburst` | Default when neither a request nor a profile selects a model. |
+| `MONTHLY_LIMIT` | `900` | Positive integer shared across projects. The retired `DAILY_LIMIT` is ignored. |
+| `DATA_DIR` | `data` | Root for persistent state. Set to `/data` on Railway. |
+| `PROJECT_KEY_HASHES` | `{}` | JSON mapping of project names to unique SHA-256 hex digests. |
+| `PUBLIC_BASE_URL` | Automatic | External origin without `/mcp`. Falls back to HTTPS on `RAILWAY_PUBLIC_DOMAIN`, then local HTTP on `PORT`. |
+| `HOST` | `0.0.0.0` | Listening interface. Use loopback for local development. |
+| `IMAGE_MCP_PUBLIC_LINKS` | `false` | Explicitly opt into unlisted image URLs accessible to anyone with the link. |
+| `IMAGE_MCP_STORAGE_LIMIT_BYTES` | `1073741824` | Shared image storage budget, including original and preview files. |
+| `IMAGE_MCP_MAX_BODY_BYTES` | `20971520` | Maximum MCP HTTP request body in bytes. OAuth endpoints have a separate 64 KiB limit. |
+| `PORT` | `8000` | Listening port. Railway supplies its own value. |
+
+### Project access
+
+Owner sessions can select any project. The default name is `default`. Use 1-63 lowercase letters, digits, underscores or hyphens, starting with a letter or digit.
+
+For a separate project, generate an independent 32-byte random bearer secret in a secret manager. Store only its SHA-256 hex digest in `PROJECT_KEY_HASHES`, for example `{"catalog":"<64 lowercase hex characters>"}`. Give the client the original secret privately. Include `"project":"catalog"` on calls that accept a project. A project key can manage that library and spend the shared allowance.
+
+OAuth access tokens last up to 24 hours. An OAuth token family has a maximum lifetime of 90 days from sign-in, even when refreshed. Refresh tokens rotate on use; replay invalidates the affected token family. Upgrading from a version that did not track token families requires a one-time OAuth sign-in. Static owner and project credentials are retained. After revoking OAuth sessions, rotate `IMAGE_MCP_TOKEN` separately if the password was exposed. To replace a disabled project key, issue a new secret and deploy its new digest.
+
+### Image access and privacy
+
+By default, the image route requires authorization for the owning project or the owner account. Clients need authorized access to retrieve originals or previews. Image responses request no caching; previously downloaded copies may still exist. Set `IMAGE_MCP_PUBLIC_LINKS=true` only if you explicitly need unlisted, anonymously retrievable URLs for legacy clients. Anyone who receives such a link can view the file; do not enable this mode for confidential or customer material. Deletion or revocation cannot recall copies already downloaded.
+
+The service normalizes uploaded images and removes metadata. It is not a guarantee of anonymity, and prompts, result details and files remain on your persistent volume until managed or removed. For provider retention details see [OpenAI API data controls](https://developers.openai.com/api/docs/guides/your-data).
+
+### Accounting
+
+A request for three images reserves three units before dispatch. With two units left, the server refuses the entire request. Failed and interrupted attempts remain counted. Uploads consume zero units. Crossing 80% triggers a warning in the response and server logs.
+
+The estimate for supported GPT Image 2.5 and 2.6 models uses USD 5 per million text input tokens, 8 per million image input tokens and 30 per million output tokens before discounts. Calls with missing usage details appear as unpriced. The attempt allowance does not guarantee a monetary ceiling. Check [OpenAI pricing](https://developers.openai.com/api/docs/pricing) and your billing dashboard for actual charges.
+
+## Railway
+
+1. Connect the GitHub repository and select the intended release branch. A deployment can restart the service, so finish active batches first.
+2. Use the [Dockerfile](Dockerfile) and [railway.json](railway.json). Run one replica and one process. The queue and OAuth cache are process-local. Keep the volume private and use HTTPS.
+3. Attach a persistent volume at `/data`. Set `DATA_DIR=/data` and both required secrets. Railway's `RAILWAY_VOLUME_MOUNT_PATH` lets the server reject a data directory outside the mount.
+4. Enable a public HTTPS domain. For a custom origin, set `PUBLIC_BASE_URL` to that origin. Deploy and check `GET /health` for HTTP 200 and `ok`.
+5. Check that unauthenticated `POST /mcp` returns 401. Connect with OAuth or Bearer and call `get_budget` before sending a paid request.
+
+| Path under `DATA_DIR` | Contents |
+| --- | --- |
+| `images/` | Originals and JPEG previews served through `/i/{name}`. SVG uses a sandboxed content policy. |
+| `activity.sqlite3` | Projects, prompts, attempts, provider usage, settings and file ownership. |
+| `oauth-state.json` | Client registrations and hashed OAuth tokens. |
+| `revoked-keys.json` | Disabled project key digests, independent of OAuth sessions. |
+
+Back up the full volume before migrations or rollback. For an existing installation, ensure its data volume is writable by container UID/GID 10001 and expect a one-time OAuth sign-in after upgrade. Check your hosting plan for backup and log-retention options. On first ledger startup, existing originals are imported into `default` by filename date. Historical failures from before the ledger existed cannot be recovered. Preserve the private volume when upgrading.
+
+## Security and verification
+
+The test suite uses synthetic images and fake provider responses, so it does not spend API credits. It checks request validation, per-project access, OAuth revocation, storage accounting, file lifecycle and the image API boundary. See [CI](.github/workflows/ci.yml) and [security reporting](SECURITY.md). Real provider capabilities depend on your account, model access and the current OpenAI API.
+
+Before sharing or deploying, configure a strong random owner credential, project-specific keys where needed, a private persistent volume, TLS, and reasonable usage and storage limits. The default installation is for one trusted owner and its authorized projects. The provider response and partial stream also have a bounded response size. On a restart, the service reconciles interrupted file writes using pending-file records and preserves unrelated legacy files.
+
+## Troubleshooting
+
+| Symptom | What to check |
+| --- | --- |
+| Health works but the client gets 401 | Use the full `/mcp` endpoint. Reconnect OAuth or check the bearer secret. Health is public. |
+| The client shows only two tools | Refresh tool discovery or reconnect. This release exposes 16 tools. |
+| The image URL returns 404 or does not show in chat | Retrieve it with an authorized Bearer credential or use the preview attached to the MCP response. |
+| Storage limit reached | Inspect project storage and remove unneeded tracked files only after confirmation, or deliberately raise the configured limit. |
+| An edit cannot find an image | Use a raster link from the same server and project. Upload external photos first. |
+| A profile rejects complexity | Choose a 2.6 model for a profile that sets complexity. |
+| A batch stopped | Inspect `get_job` and `get_history`. One failed item stops the batch. Check completed results before resubmitting. |
+| A job disappeared after deployment | The queue keeps up to 64 jobs in memory, including up to eight active batches. One batch runs at a time. Restarts clear jobs without replay. |
+| Monthly allowance reached | Check `get_budget` and `get_usage`. The allowance resets at the next UTC month. Deleting files does not refund attempts. |
+
+[OpenAI image generation guide](https://developers.openai.com/api/docs/guides/image-generation) · [Railway GitHub deployments](https://docs.railway.com/deployments/github-autodeploys)
+
+## License
+
+See [LICENSE](LICENSE). GPT Image MCP is an independent project. OpenAI and the names of client products belong to their respective owners.

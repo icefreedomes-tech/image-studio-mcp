@@ -1,0 +1,531 @@
+"""Authenticated GPT Image MCP service. Shared links grant read access to individual images."""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import logging
+import json
+import os
+import re
+import secrets
+import threading
+from collections.abc import Callable
+from dataclasses import dataclass, fields
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Literal, Optional
+from pydantic import StrictInt, StrictStr
+
+from mcp.server.auth.settings import AuthSettings, ClientRegistrationOptions, RevocationOptions
+from mcp.server.mcpserver import MCPServer
+from mcp.server.mcpserver.exceptions import ToolError
+from mcp.server.transport_security import TransportSecuritySettings
+from mcp_types import ImageContent, TextContent
+from starlette.applications import Starlette
+from starlette.requests import Request
+from starlette.responses import FileResponse, PlainTextResponse, Response
+
+from . import core
+from .ledger import Ledger, DEFAULT_LIMIT, WARNING_PERCENT, estimate
+from .jobs import Queue, job_tools, options
+from .library import access, library_tools
+from mcp.server.auth.middleware.auth_context import get_access_token
+from .oauth import SingleUserOAuthProvider
+
+log = logging.getLogger("image_mcp")
+
+DEFAULT_MODEL = "gpt-image-2.6-sunburst"
+MIN_TOKEN_LENGTH = 32
+PREVIEW_EXTENSION = "jpg"
+FILE_NAME = re.compile(r"^\d{8}-[A-Za-z0-9_-]{32}\.(png|jpeg|webp|gif|svg|jpg)$")
+MEDIA_TYPES = {**core.MEDIA_TYPES, PREVIEW_EXTENSION: "image/jpeg"}
+# An SVG opened directly could carry script; serve it as an inert document.
+SVG_HEADERS = {"Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; sandbox"}
+
+# The tool schemas list the allowed values, so the model sees every choice.
+Quality = Literal[core.QUALITIES]  # type: ignore[valid-type]
+Complexity = Literal[core.COMPLEXITIES]  # type: ignore[valid-type]
+Background = Literal[core.BACKGROUNDS]  # type: ignore[valid-type]
+OutputFormat = Literal[core.OUTPUT_FORMATS]  # type: ignore[valid-type]
+Moderation = Literal[core.MODERATIONS]  # type: ignore[valid-type]
+
+Generator = Callable[[str, core.ImageRequest], core.Generation]
+Content = list[TextContent | ImageContent]
+
+
+class ConfigError(Exception):
+    pass
+
+
+@dataclass(frozen=True)
+class Config:
+    token: str
+    openai_api_key: str
+    data_dir: Path
+    public_base_url: str
+    monthly_limit: int = DEFAULT_LIMIT
+    model: str = DEFAULT_MODEL
+    public_links: bool = False
+    storage_limit_bytes: int = 1024**3
+    max_body_bytes: int = 20 * 1024**2
+
+    @property
+    def image_dir(self) -> Path:
+        return self.data_dir / "images"
+
+    @property
+    def oauth_state_file(self) -> Path:
+        return self.data_dir / "oauth-state.json"
+
+    @classmethod
+    def from_env(cls, env: dict[str, str] | None = None) -> Config:
+        env = dict(os.environ if env is None else env)
+
+        token = env.get("IMAGE_MCP_TOKEN", "")
+        if len(token) < MIN_TOKEN_LENGTH:
+            raise ConfigError(f"IMAGE_MCP_TOKEN must be at least {MIN_TOKEN_LENGTH} characters")
+        api_key = env.get("OPENAI_API_KEY", "")
+        if not api_key:
+            raise ConfigError("OPENAI_API_KEY is not set")
+
+        base_url = env.get("PUBLIC_BASE_URL", "")
+        if not base_url and env.get("RAILWAY_PUBLIC_DOMAIN"):
+            base_url = f"https://{env['RAILWAY_PUBLIC_DOMAIN']}"
+        if not base_url:
+            base_url = f"http://127.0.0.1:{env.get('PORT', '8000')}"
+
+        try:
+            monthly_limit = int(env.get("MONTHLY_LIMIT", str(DEFAULT_LIMIT)))
+        except ValueError as error:
+            raise ConfigError("MONTHLY_LIMIT must be a whole number") from error
+
+        if monthly_limit <= 0:
+            raise ConfigError("MONTHLY_LIMIT must be positive")
+        mount = env.get("RAILWAY_VOLUME_MOUNT_PATH")
+        if mount and not Path(env.get("DATA_DIR", "data")).resolve().is_relative_to(Path(mount).resolve()):
+            raise ConfigError("DATA_DIR must be on the persistent volume")
+        try:
+            storage_limit = int(env.get("IMAGE_MCP_STORAGE_LIMIT_BYTES", str(1024**3)))
+            body_limit = int(env.get("IMAGE_MCP_MAX_BODY_BYTES", str(20 * 1024**2)))
+        except ValueError as error:
+            raise ConfigError("storage and body limits must be integers") from error
+        public_links = env.get("IMAGE_MCP_PUBLIC_LINKS", "false").lower()
+        if storage_limit <= 0 or body_limit <= 0 or public_links not in ("true", "false"):
+            raise ConfigError("limits must be positive and IMAGE_MCP_PUBLIC_LINKS true or false")
+        return cls(
+            token=token,
+            openai_api_key=api_key,
+            data_dir=Path(env.get("DATA_DIR", "data")),
+            public_base_url=base_url.rstrip("/"),
+            monthly_limit=monthly_limit,
+            model=env.get("IMAGE_MODEL") or DEFAULT_MODEL,
+            public_links=public_links == "true", storage_limit_bytes=storage_limit, max_body_bytes=body_limit,
+        )
+
+
+def pending_marker(directory, stem):
+    return directory / f".pending-{stem}.json"
+
+
+def clear_pending(directory, stem):
+    try:
+        pending_marker(directory, stem).unlink(missing_ok=True)
+    except OSError:
+        log.warning("Could not clear committed image marker")
+
+
+def recover_pending(directory, ledger):
+    """Only remove interrupted files recorded by this version, never legacy files."""
+    for marker in directory.glob(".pending-*.json"):
+        stem = marker.name.removeprefix(".pending-").removesuffix(".json")
+        try:
+            extensions = json.loads(marker.read_text(encoding="utf-8"))
+            if not isinstance(extensions, list) or not extensions or any(
+                ext not in MEDIA_TYPES or not FILE_NAME.fullmatch(f"{stem}.{ext}") for ext in extensions
+            ):
+                continue
+            original = next(ext for ext in extensions if ext != PREVIEW_EXTENSION)
+            if ledger.file_project(f"{stem}.{original}") is None:
+                for extension in extensions:
+                    (directory / f"{stem}.{extension}").unlink(missing_ok=True)
+            marker.unlink()
+        except (OSError, ValueError, StopIteration, TypeError):
+            log.warning("An interrupted image marker requires manual review")
+
+
+def save_image(image_dir: Path, image: core.GeneratedImage, preview: bytes | None) -> str:
+    """Write the original and its preview under one random stem; return the stem."""
+
+    image_dir.mkdir(parents=True, exist_ok=True)
+    stem = f"{datetime.now(timezone.utc).strftime('%Y%m%d')}-{secrets.token_urlsafe(24)}"
+    files = [(image.extension, image.data)]
+    if preview is not None:
+        files.append((PREVIEW_EXTENSION, preview))
+    marker = pending_marker(image_dir, stem)
+    if any((image_dir / f"{stem}.{ext}").exists() for ext, _ in files):
+        raise FileExistsError("image stem already exists")
+    with marker.open("x", encoding="utf-8") as file:
+        json.dump([ext for ext, _ in files], file)
+        file.flush()
+        os.fsync(file.fileno())
+    written = []
+    try:
+        for extension, data in files:
+            path = image_dir / f"{stem}.{extension}"
+            with path.open("xb") as destination:
+                written.append(path)
+                destination.write(data)
+                destination.flush()
+                os.fsync(destination.fileno())
+    except BaseException:
+        for path in written:
+            path.unlink(missing_ok=True)
+        clear_pending(image_dir, stem)
+        raise
+    return stem
+
+
+def load_reference(config: Config, link: str, role: str) -> core.Reference:
+    """Read an input image from this server's own files, named by its link."""
+
+    prefix = f"{config.public_base_url}/i/"
+    name = link.strip()
+    if name.startswith(prefix):
+        name = name[len(prefix):]
+    if not FILE_NAME.fullmatch(name):
+        raise ToolError(f"{role} must be a link to an image this server generated ({prefix}...), got {link!r}")
+    extension = name.rsplit(".", 1)[1]
+    if extension in ("svg", "gif"):
+        raise ToolError(f"{role} must be a still PNG, JPEG or WebP")
+    path = config.image_dir / name
+    if not path.is_file():
+        raise ToolError(f"{role} {name} is not on this server")
+    if path.stat().st_size > core.MAX_REFERENCE_BYTES:
+        raise ToolError(f"{role} exceeds 12 MiB")
+    return core.Reference(data=path.read_bytes(), filename=name, media_type=MEDIA_TYPES[extension])
+
+
+def _summary(config: Config, request: core.ImageRequest, saved: list[tuple[str, core.GeneratedImage, bool]],
+             generation: core.Generation, budget: Ledger) -> str:
+    base = f"{config.public_base_url}/i"
+    lines = []
+    for stem, image, has_preview in saved:
+        lines.append(f"Image ready: {base}/{stem}.{image.extension}")
+        if has_preview:
+            lines.append(f"Preview: {base}/{stem}.{PREVIEW_EXTENSION}")
+    lines.append("Show the user every attached preview. Downloads require bearer authorization." if not config.public_links else "Show the user every image, in this form:")
+    for stem, image, has_preview in saved:
+        url = f"{base}/{stem}.{image.extension}"
+        if has_preview:
+            if config.public_links:
+                lines.append(f"![preview]({base}/{stem}.{PREVIEW_EXTENSION})")
+            lines.append(f"[Full-size original ({image.width}x{image.height} {image.extension.upper()})]({url})")
+        else:
+            lines.append(f"[{image.extension.upper()} original]({url})")
+    lines += [
+        "",
+        f"Requested size: {request.size}, model: {request.model}, format: {request.output_format}",
+        f"Request id: {generation.request_id or 'n/a'}",
+        f"UTC month: {budget.budget()['used']} of {config.monthly_limit}",
+    ]
+    return "\n".join(lines)
+
+
+def build_mcp(config: Config, generator: Generator) -> MCPServer:
+    provider = SingleUserOAuthProvider(config.token, config.oauth_state_file, config.public_base_url)
+    mcp = MCPServer(
+        "GPT Image MCP",
+        instructions=(
+            "Generates and edits pictures with OpenAI's GPT Image models. Each call costs "
+            "money, so generate once per request and ask before making variations or "
+            "raising quality, size or n. Show the user every attached preview and the original link. "
+            + ("Use Markdown images for shared previews." if config.public_links else
+               "Original links require bearer authorization; do not embed credentials or unsecured Markdown images.")
+        ),
+        auth_server_provider=provider,
+        auth=AuthSettings(
+            issuer_url=config.public_base_url,
+            resource_server_url=f"{config.public_base_url}/mcp",
+            validate_token_resource=True,
+            client_registration_options=ClientRegistrationOptions(enabled=True),
+            revocation_options=RevocationOptions(enabled=True),
+        ),
+    )
+    budget = Ledger(config.data_dir, config.monthly_limit)
+    budget.import_originals(config.image_dir, FILE_NAME)
+    budget.recover()
+    recover_pending(config.image_dir, budget)
+    storage_lock = threading.RLock()
+
+    def check_storage(additional=0):
+        total = sum(p.stat().st_size for p in config.image_dir.glob("*") if p.is_file())
+        if total + additional >= config.storage_limit_bytes:
+            raise core.ImageError("image storage limit reached")
+
+    def cleanup(stem, extension):
+        for suffix in (extension, PREVIEW_EXTENSION):
+            (config.image_dir / f"{stem}.{suffix}").unlink(missing_ok=True)
+        clear_pending(config.image_dir, stem)
+
+    def bounded_save(directory, image, preview):
+        check_storage(len(image.data) + len(preview or b""))
+        return save_image(directory, image, preview)
+
+    library_tools(mcp, config, budget, provider, bounded_save, FILE_NAME, storage_lock, cleanup, lambda stem: clear_pending(config.image_dir, stem))
+
+    def build(prompt: str, project: str, profile=None, images=None, mask=None, markup=None, **args):
+        access(project)
+        if not isinstance(prompt, str) or (images is not None and not isinstance(images, list)):
+            raise ValueError("use a text prompt and image array")
+        for key in ("n", "frame_count", "frame_duration_ms", "output_compression"):
+            if args.get(key) is not None and type(args[key]) is not int:
+                raise ValueError(f"{key} must be an integer")
+        if images is not None and not 1 <= len(images) <= core.MAX_REFERENCES:
+            raise ValueError("use 1-16 images")
+        if set(args) - {f.name for f in fields(core.ImageRequest)} or {"references", "progress"} & args.keys():
+            raise ValueError("unsupported arguments")
+
+        def ref(link, role):
+            if not isinstance(link, str):
+                raise ValueError("reference must be a string")
+            name = link.strip().removeprefix(config.public_base_url + "/i/")
+            if not FILE_NAME.fullmatch(name) or not budget.info(project, name.removesuffix(".jpg"), preview=name.endswith(".jpg")):
+                raise ValueError("unknown project image")
+            return load_reference(config, link, role)
+
+        chosen = options(profile, config.model, args)
+        chosen["size"] = core.canonical_size(chosen.get("size", "auto"))
+        return core.ImageRequest(
+            prompt=prompt, **chosen,
+            references=tuple(ref(link, "image") for link in images or []),
+            mask=ref(mask, "mask") if mask else None,
+            markup=ref(markup, "markup") if markup else None,
+        )
+
+    async def direct(args):
+        try:
+            request = build(**{k: v for k, v in args.items() if k != "direct"})
+            return await run(request, args["project"])
+        except (ValueError, core.ImageError) as error:
+            raise ToolError(str(error)) from error
+
+    def save_all(generation, event, cost):
+        saved, previews = [], []
+        with storage_lock:
+            try:
+                for image in generation.images:
+                    preview = core.make_preview(image)
+                    stem = bounded_save(config.image_dir, image, preview)
+                    saved.append((stem, image, preview is not None))
+                    if preview:
+                        previews.append(ImageContent(type="image", data=base64.b64encode(preview).decode(), mime_type="image/jpeg"))
+                names = [f"{stem}.{img.extension}" for stem, img, _ in saved]
+                result = dict(images=[config.public_base_url + "/i/" + name for name in names],
+                              usage=generation.usage, request_id=generation.request_id)
+                budget.finish(event, result, names, cost)
+            except BaseException:
+                for stem, image, _ in saved:
+                    cleanup(stem, image.extension)
+                raise
+            for stem, _, _ in saved:
+                clear_pending(config.image_dir, stem)
+        return saved, previews
+
+    gate = asyncio.Semaphore(2)
+
+    async def run(request: core.ImageRequest, project: str, state=None) -> Content:
+        core.validate(request)
+        settings = {f.name: getattr(request, f.name) for f in fields(request)
+                    if f.name not in ("references", "mask", "markup", "progress")}
+        settings["images"] = [ref.filename for ref in request.references]
+        async with gate:
+            if state is not None and state["status"] == "cancelled":
+                raise ValueError("job cancelled")
+            token = get_access_token()
+            if token is None or not await provider.load_access_token(token.token):
+                raise ValueError("access revoked")
+            with storage_lock:
+                check_storage()
+            event, warn = budget.reserve(project, request.n, settings)
+            warning = f"Warning: {WARNING_PERCENT}% of monthly allowance reached." if warn else ""
+            if warn:
+                log.warning(warning)
+            cost = None
+            try:
+                generation = await asyncio.to_thread(generator, config.openai_api_key, request)
+                if len(generation.images) != request.n:
+                    raise core.ImageError("unexpected image count")
+                cost = estimate(request.model, generation.usage)
+                saved, previews = await asyncio.to_thread(save_all, generation, event, cost)
+            except Exception as exc:
+                budget.finish(event, {"warning": warning}, cost=cost, status="failed")
+                reason = str(exc) if isinstance(exc, core.ImageError) else "Image processing failed"
+                raise ValueError(reason + " " + warning) from exc
+        log.info("Saved %d images for event %d", len(saved), event)
+        summary = _summary(config, request, saved, generation, budget)
+        if cost is not None:
+            summary += f"\nEstimated USD: {cost:.6f}"
+        return [TextContent(type="text", text=summary + "\n" + warning), *previews]
+
+    job_tools(mcp, Queue(build, run))
+
+    @mcp.tool()
+    async def generate_image(
+        prompt: StrictStr,
+        model: Optional[StrictStr] = None,
+        size: Optional[StrictStr] = None,
+        quality: Optional[Quality] = None,
+        complexity: Optional[Complexity] = None,
+        background: Optional[Background] = None,
+        output_format: Optional[OutputFormat] = None,
+        output_compression: Optional[StrictInt] = None,
+        moderation: Optional[Moderation] = None,
+        n: StrictInt = 1,
+        frame_count: Optional[StrictInt] = None,
+        frame_duration_ms: Optional[StrictInt] = None,
+        project: StrictStr = "default",
+        profile: Optional[StrictStr] = None,
+    ) -> Content:
+        """Generate images from a text prompt and return links plus previews.
+
+        prompt: a full description of the picture - subject, setting, composition,
+            light, style. Text that must appear in the image goes in quotes.
+        project: lowercase project slug. profile: a preset from list_profiles.
+        model: gpt-image-2.6-sunburst (the server default unless IMAGE_MODEL says
+            otherwise), gpt-image-2.6-flare, gpt-image-2.5-sunburst or
+            gpt-image-2.5-flare. Sunburst is the top quality line; Flare is faster
+            and cheaper.
+        size: "auto" (the model picks) or WIDTHxHEIGHT. Both sides divisible by 16,
+            longest side at most 3840, aspect ratio between 1:3 and 3:1, total
+            pixels between 655,360 and 8,294,400; above 2560x1440 is experimental.
+            Common: 1024x1024 square, 1536x1024 landscape 3:2, 1024x1536 portrait,
+            1088x1360 portrait 4:5, 1920x1088 wide, 3840x2160 4K.
+        quality: low, medium, high, xhigh, max or auto. Higher costs more.
+        complexity: low, medium or high (2.6 models; API default high). Lower is
+            faster for simple pictures.
+        background: transparent (png or webp only), opaque or auto.
+        output_format: png (default), jpeg, webp, gif (animated) or svg (vector,
+            one image per call, no edits).
+        output_compression: 0-100, jpeg and webp only.
+        moderation: auto (default) or low.
+        n: how many images, 1-10. Each one counts against the monthly limit.
+        frame_count: gif only, 2-16 frames (API default 9).
+        frame_duration_ms: gif only, 20-2000 ms per frame (API default 200).
+
+        Show each attached preview and the link to each full-resolution original.
+        Markdown previews are available only in explicitly enabled public-link mode.
+        """
+
+        return await direct(locals())
+
+    @mcp.tool()
+    async def edit_image(
+        prompt: StrictStr,
+        images: list[StrictStr],
+        mask: Optional[StrictStr] = None,
+        markup: Optional[StrictStr] = None,
+        model: Optional[StrictStr] = None,
+        size: Optional[StrictStr] = None,
+        quality: Optional[Quality] = None,
+        complexity: Optional[Complexity] = None,
+        background: Optional[Background] = None,
+        output_format: Optional[OutputFormat] = None,
+        output_compression: Optional[StrictInt] = None,
+        moderation: Optional[Moderation] = None,
+        n: StrictInt = 1,
+        frame_count: Optional[StrictInt] = None,
+        frame_duration_ms: Optional[StrictInt] = None,
+        project: StrictStr = "default",
+        profile: Optional[StrictStr] = None,
+    ) -> Content:
+        """Edit images, or combine several into a new one, and return links plus previews.
+
+        prompt: what to change or make, e.g. "put the lamp from image 2 on the
+            table in image 1".
+        images: links to images this server generated earlier (the "Image ready"
+            or "Preview" links, or just their file names). The first one is the
+            image being edited; the rest are references. SVG cannot be an input.
+        mask: optional link to an image of this server with an alpha channel, the
+            same size and format as the first image; its transparent areas mark
+            what to change. Generate one with background="transparent".
+        markup: link to a transparent PNG overlay matching the first image, instead of mask.
+        The other options work exactly as in generate_image (no svg output here).
+
+        Show each attached preview and the link to each full-resolution original.
+        Markdown previews are available only in explicitly enabled public-link mode.
+        """
+
+        return await direct(locals())
+
+    @mcp.custom_route("/health", methods=["GET"])
+    async def health(_: Request) -> Response:
+        return PlainTextResponse("ok", headers={"X-Image-MCP-Version": "3"})
+
+    @mcp.custom_route("/i/{name}", methods=["GET"])
+    async def image(request: Request) -> Response:
+        name = request.path_params["name"]
+        path = config.image_dir / name
+        if not FILE_NAME.fullmatch(name) or not path.is_file():
+            return PlainTextResponse("Not Found", status_code=404)
+        project = budget.file_project(name)
+        if project is None:
+            return PlainTextResponse("Not Found", status_code=404)
+        if not config.public_links:
+            scheme, _, secret = request.headers.get("authorization", "").partition(" ")
+            token = await provider.load_access_token(secret) if scheme.lower() == "bearer" else None
+            if token is None or token.subject not in ("owner", "project:" + project):
+                return PlainTextResponse("Not Found", status_code=404)
+        extension = name.rsplit(".", 1)[1]
+        headers = {"Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff"}
+        if extension == "svg":
+            headers.update(SVG_HEADERS)
+        return FileResponse(path, media_type=MEDIA_TYPES[extension], headers=headers)
+
+    @mcp.custom_route("/login", methods=["GET"])
+    async def login_page(request: Request) -> Response:
+        return await provider.login_page(request)
+
+    @mcp.custom_route("/login", methods=["POST"])
+    async def login_submit(request: Request) -> Response:
+        return await provider.login_submit(request)
+
+    return mcp
+
+
+def build_app(config: Config, generator: Generator = core.generate) -> Starlette:
+    mcp = build_mcp(config, generator)
+    # Bearer tokens are the access control. Host/Origin checks protect servers
+    # bound to localhost from DNS rebinding; this one is public by design.
+    app = mcp.streamable_http_app(
+        stateless_http=True,
+        json_response=True,
+        transport_security=TransportSecuritySettings(enable_dns_rebinding_protection=False),
+    )
+    from .limits import BodyLimit
+    app.add_middleware(BodyLimit, limit=config.max_body_bytes)
+    return app
+
+
+def main() -> None:
+    import uvicorn
+
+    os.umask(0o077)
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
+    try:
+        config = Config.from_env()
+    except ConfigError as error:
+        raise SystemExit(f"configuration error: {error}") from error
+    uvicorn.run(
+        build_app(config),
+        host=os.environ.get("HOST", "0.0.0.0"),
+        port=int(os.environ.get("PORT", "8000")),
+        access_log=False,
+        limit_concurrency=24,
+        proxy_headers=True,
+        forwarded_allow_ips="*",
+    )
+
+
+if __name__ == "__main__":
+    main()

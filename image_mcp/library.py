@@ -1,0 +1,135 @@
+"""Authenticated library operations for a single project."""
+import base64
+import io
+import json
+import re
+from shutil import disk_usage
+
+from mcp.server.auth.middleware.auth_context import get_access_token
+from PIL import Image, ImageOps
+
+from . import core
+
+
+def access(project):
+    token = get_access_token()
+    if not isinstance(project, str) or not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,62}", project):
+        raise ValueError("use a lowercase project slug")
+    if not token or token.subject not in ("owner", "project:" + project):
+        raise ValueError("project access denied")
+    return token.subject == "owner"
+
+
+def admin(confirm):
+    if not confirm or not access("default"):
+        raise ValueError("owner confirmation required")
+
+
+def uploaded(data):
+    if len(data) > 16 * 1024**2:
+        raise ValueError("upload exceeds 12 MiB")
+    raw = base64.b64decode(data, validate=True)
+    with Image.open(io.BytesIO(raw), formats=["PNG", "JPEG", "WEBP"]) as source:
+        if source.width * source.height > 16_000_000 or getattr(source, "is_animated", False):
+            raise ValueError("provide a still image up to 16 megapixels")
+        fmt = source.format
+        image = ImageOps.exif_transpose(source)
+        alpha = "A" in image.getbands() or "transparency" in image.info
+        image = image.convert("RGBA" if alpha else "RGB")
+        image.info.clear()
+        buf = io.BytesIO()
+        image.save(buf, format=fmt, quality=98, lossless=True)
+        if buf.tell() > 12 * 1024**2:
+            raise ValueError("normalized image exceeds 12 MiB")
+        return core.GeneratedImage(buf.getvalue(), fmt.lower(), *image.size)
+
+
+def library_tools(mcp, cfg, ledger, provider, save, pattern, storage_lock, cleanup, committed):
+    def lookup(project, image):
+        access(project)
+        name = image.removeprefix(cfg.public_base_url + "/i/")
+        if not pattern.fullmatch(name):
+            raise ValueError("invalid name")
+        info = ledger.info(project, name)
+        path = cfg.image_dir / name
+        if not info or not path.is_file():
+            raise ValueError("unknown project image")
+        return path, info
+
+    @mcp.tool()
+    def upload_image(data: str, project: str = "default") -> str:
+        """Import raw base64 PNG, JPEG or WebP. Returns a link requiring project access unless public links are enabled."""
+        access(project)
+        image = uploaded(data)
+        event, _ = ledger.reserve(project, 0, dict(upload=True, width=image.width, height=image.height))
+        stem = None
+        with storage_lock:
+            try:
+                stem = save(cfg.image_dir, image, core.make_preview(image))
+                name = stem + "." + image.extension
+                url = cfg.public_base_url + "/i/" + name
+                ledger.finish(event, {"images": [url]}, [name])
+            except Exception:
+                if stem is not None:
+                    cleanup(stem, image.extension)
+                ledger.finish(event, {}, status="failed")
+                raise
+            committed(stem)
+        return url
+
+    @mcp.tool()
+    def get_image_info(image: str, project: str = "default") -> str:
+        """Inspect settings and usage by original link."""
+        path, info = lookup(project, image)
+        return json.dumps(dict(info, bytes=path.stat().st_size))
+
+    @mcp.tool()
+    def delete_image(image: str, confirm: bool, project: str = "default") -> str:
+        """Permanently remove one original and preview only upon explicit user confirmation."""
+        path, _ = lookup(project, image)
+        if not confirm:
+            raise ValueError("confirmation required")
+        with storage_lock:
+            ledger.forget(project, path.name)
+            path.unlink(missing_ok=True)
+            path.with_suffix(".jpg").unlink(missing_ok=True)
+        return "Removed. Accounting history retained."
+
+    @mcp.tool()
+    def get_storage(project: str = "default") -> str:
+        """Count tracked images and their bytes including previews."""
+        owner = access(project)
+        paths = [cfg.image_dir / name for name in ledger.files(project)]
+        total = sum(p.stat().st_size for path in paths for p in (path, path.with_suffix(".jpg")) if p.exists())
+        return json.dumps(dict(originals=len(paths), bytes=total, free=disk_usage(cfg.data_dir).free if owner else None))
+
+    @mcp.tool()
+    def get_history(project: str = "default", limit: int = 10, offset: int = 0) -> str:
+        """Most recent attempts and uploads, including prompts and result links. Up to 50 at once."""
+        access(project)
+        return json.dumps(ledger.history(project, limit, offset))
+
+    @mcp.tool()
+    def get_usage(project: str = "default") -> str:
+        """UTC month usage. Standard USD estimate excludes unpriced calls and cache discounts."""
+        access(project)
+        return json.dumps(ledger.usage(project))
+
+    @mcp.tool()
+    def get_budget() -> str:
+        """Global UTC month safety limit and remaining image attempts."""
+        return json.dumps(ledger.budget())
+
+    @mcp.tool()
+    def revoke_sessions(confirm: bool) -> str:
+        """Owner only. Revoke all OAuth sessions with explicit confirmation."""
+        admin(confirm)
+        provider.sign_out()
+        return "OAuth sessions revoked"
+
+    @mcp.tool()
+    def revoke_project_keys(project: str, confirm: bool) -> str:
+        """Owner only. Disable a project bearer key until rotated."""
+        admin(confirm)
+        provider.disable_project(project)
+        return "Project key disabled"

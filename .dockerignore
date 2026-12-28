@@ -1,0 +1,20 @@
+# Allow only the runtime build inputs. Never send local data, credentials,
+# private worklogs, tests or Git history to the Docker build context.
+**
+!Dockerfile
+!requirements.txt
+!constraints.txt
+!image_mcp/
+!image_mcp/**
+**/__pycache__/
+**/*.pyc
+**/.env*
+**/worklog*
+.env.*
+worklog/
+oauth-state.json
+revoked-keys.json
+*.sqlite3
+*.sqlite3-wal
+*.sqlite3-shm
+.github/
