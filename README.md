@@ -1,8 +1,8 @@
-# GPT Image MCP
+# Image Studio MCP
 
 **Your image workspace, available from any compatible AI agent.**
 
-GPT Image MCP is a self-hosted MCP server for generating and editing images with OpenAI's Images API. Bring the same project library, reference images, repeatable rendering presets and usage controls to your coding assistant or automation workflow.
+Image Studio MCP is a self-hosted MCP server for generating and editing images with OpenAI's Images API, including GPT Image 2.6 and 2.5 models. Bring the same project library, reference images, repeatable rendering presets and usage controls to your coding assistant or automation workflow.
 
 ![Python 3.12](https://img.shields.io/badge/Python-3.12-3776AB?style=flat-square&logo=python&logoColor=white)
 ![MCP](https://img.shields.io/badge/MCP-Streamable_HTTP-20232A?style=flat-square)
@@ -10,13 +10,13 @@ GPT Image MCP is a self-hosted MCP server for generating and editing images with
 ![Docker](https://img.shields.io/badge/Docker-2496ED?style=flat-square&logo=docker&logoColor=white)
 ![Railway](https://img.shields.io/badge/Railway-131C27?style=flat-square&logo=railway&logoColor=white)
 
-[Why GPT Image MCP](#why-gpt-image-mcp) · [Quick start](#quick-start) · [Connect](#connect) · [Examples](#examples) · [Tools](#tools) · [Run locally](#run-locally) · [Configuration](#configuration) · [Railway](#railway) · [Troubleshooting](#troubleshooting)
+[Why Image Studio MCP](#why-image-studio-mcp) · [Quick start](#quick-start) · [Connect](#connect) · [Examples](#examples) · [Tools](#tools) · [Run locally](#run-locally) · [Configuration](#configuration) · [Railway](#railway) · [Troubleshooting](#troubleshooting)
 
-## Why GPT Image MCP?
+## Why Image Studio MCP?
 
 An image API is useful for a single generation. A reusable creative workflow needs more: a place to keep source photographs and outputs, a way to reuse settings, a way to edit pictures without starting over, and visibility into the attempts and costs made by different agents.
 
-GPT Image MCP brings those capabilities into one service:
+Image Studio MCP brings those capabilities into one service:
 
 | Capability | Practical benefit |
 | --- | --- |
@@ -31,11 +31,13 @@ GPT Image MCP brings those capabilities into one service:
 
 Use it with MCP-compatible clients that support Streamable HTTP and the relevant authentication flow. Examples include coding agents such as Claude Code and Cursor. It is also suitable for catalog production, design systems, editorial imagery, social content and scripted creative workflows. Check your client's support for remote MCP, binary content and authentication.
 
-GPT Image MCP is an independent integration, not an official OpenAI product. It uses your own OpenAI API account and paid API usage is billed separately from a ChatGPT subscription. It is not a free image generation service or a public shared API key. It is designed for one owner's private deployment across multiple projects, not a multi-tenant SaaS.
+Image Studio MCP is an independent integration, not affiliated with, endorsed by, or sponsored by OpenAI; it is not an official OpenAI product. It uses your own OpenAI API account and paid API usage is billed separately from a ChatGPT subscription. It is not a free image generation service or a public shared API key. It is designed for one owner's private deployment across multiple projects, not a multi-tenant SaaS.
+
+**Provider support:** This release supports OpenAI only. Additional image providers may be evaluated separately; they are not currently implemented.
 
 ## About the project
 
-GPT Image MCP lets a designer create a draft, edit it with reference photos and retrieve the original later from another client. Each project has its own prompts, files and usage history. The owner can work across projects.
+Image Studio MCP lets a designer create a draft, edit it with reference photos and retrieve the original later from another client. Each project has its own prompts, files and usage history. The owner can work across projects.
 
 | Before you start | What to know |
 | --- | --- |
@@ -50,8 +52,8 @@ GPT Image MCP lets a designer create a draft, edit it with reference photos and 
 1. Download the repository:
 
    ```bash
-   git clone https://github.com/icefreedomes-tech/gpt-image-mcp.git
-   cd gpt-image-mcp
+   git clone https://github.com/icefreedomes-tech/image-studio-mcp.git
+   cd image-studio-mcp
    ```
 
 2. Copy `.env.example` to `.env` (PowerShell: `Copy-Item .env.example .env`; bash: `cp .env.example .env`). In a private editor, set `OPENAI_API_KEY` and a unique, random `IMAGE_MCP_TOKEN` of at least 32 characters. Generate a password locally with `python -c "import secrets; print(secrets.token_urlsafe(32))"` if Python is installed. Never commit `.env`.
@@ -67,7 +69,7 @@ Deploy your own instance first, then add a remote **Streamable HTTP** server to 
 
 | Field | Value |
 | --- | --- |
-| Name | `GPT Image MCP` |
+| Name | `Image Studio MCP` |
 | Server URL | `https://your-image-mcp.example/mcp` |
 | Owner sign-in | Choose OAuth and enter the connector password on the server's login page. |
 | Project client | Set `Authorization: Bearer <project-secret>` in the client's private header settings. |
@@ -83,7 +85,7 @@ Replace `https://your-image-mcp.example/mcp` with your own deployed endpoint. Fo
 **Claude Code** ([official MCP guide](https://code.claude.com/docs/en/mcp)):
 
 ```bash
-claude mcp add --transport http --scope user gpt-image-mcp https://your-image-mcp.example/mcp
+claude mcp add --transport http --scope user image-studio-mcp https://your-image-mcp.example/mcp
 ```
 
 Open Claude Code, run `/mcp`, select the server and authenticate as the owner. For a shared project key, follow the client's private credential configuration instead of committing authorization headers.
@@ -91,8 +93,8 @@ Open Claude Code, run `/mcp`, select the server and authenticate as the owner. F
 **Codex CLI** ([official MCP guide](https://developers.openai.com/codex/mcp)):
 
 ```bash
-codex mcp add gpt-image-mcp --url https://your-image-mcp.example/mcp
-codex mcp login gpt-image-mcp
+codex mcp add image-studio-mcp --url https://your-image-mcp.example/mcp
+codex mcp login image-studio-mcp
 ```
 
 Follow the authorization prompt, then reload the session if required and verify tool discovery. A project-scoped bearer token can be supplied through the client's supported environment-variable option instead of OAuth.
@@ -102,7 +104,7 @@ Follow the authorization prompt, then reload the session if required and verify 
 ```json
 {
   "mcpServers": {
-    "gpt-image-mcp": {
+    "image-studio-mcp": {
       "url": "https://your-image-mcp.example/mcp"
     }
   }
@@ -224,7 +226,7 @@ For edits, supply 1-16 still PNG, JPEG or WebP links or filenames from the same 
 
 ```mermaid
 flowchart LR
-    Client[MCP client] -->|OAuth or Bearer| Server[GPT Image MCP]
+    Client[MCP client] -->|OAuth or Bearer| Server[Image Studio MCP]
     Server -->|Reserve attempts| Ledger[(SQLite)]
     Server -->|Generate or edit| API[OpenAI Images API]
     API -->|Image data and usage| Server
@@ -409,4 +411,4 @@ Before sharing or deploying, configure a strong random owner credential, project
 
 ## License
 
-See [LICENSE](LICENSE). GPT Image MCP is an independent project. OpenAI and the names of client products belong to their respective owners.
+See [LICENSE](LICENSE). Image Studio MCP is an independent project. OpenAI and the names of client products belong to their respective owners.

@@ -1,4 +1,4 @@
-"""Authenticated GPT Image MCP service. Shared links grant read access to individual images."""
+"""Authenticated Image Studio MCP service. Shared links grant read access to individual images."""
 
 from __future__ import annotations
 
@@ -235,7 +235,7 @@ def _summary(config: Config, request: core.ImageRequest, saved: list[tuple[str, 
 def build_mcp(config: Config, generator: Generator) -> MCPServer:
     provider = SingleUserOAuthProvider(config.token, config.oauth_state_file, config.public_base_url)
     mcp = MCPServer(
-        "GPT Image MCP",
+        "Image Studio MCP",
         instructions=(
             "Generates and edits pictures with OpenAI's GPT Image models. Each call costs "
             "money, so generate once per request and ask before making variations or "

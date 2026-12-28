@@ -2,7 +2,7 @@
 
 ## Deployment responsibilities
 
-GPT Image MCP is designed for a single owner and that owner's authorized projects. It is not a public multi-tenant API or a proxy for sharing another person's OpenAI API key. Use a private persistent volume, strong independent credentials, TLS for remote access, and bounded image storage and monthly attempts. Never include API keys, personal instance addresses, project files or production logs in public issues or examples.
+Image Studio MCP is designed for a single owner and that owner's authorized projects. It is not a public multi-tenant API or a proxy for sharing another person's OpenAI API key. Use a private persistent volume, strong independent credentials, TLS for remote access, and bounded image storage and monthly attempts. Never include API keys, personal instance addresses, project files or production logs in public issues or examples.
 
 Use the current supported dependency versions. Review release notes and advisory reports before deploying. Enable public image links only if you explicitly need them for non-confidential artifacts.
 
