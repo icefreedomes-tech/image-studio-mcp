@@ -2,9 +2,11 @@
 
 ## Deployment responsibilities
 
-Image Studio MCP is designed for a single owner and that owner's authorized projects. It is not a public multi-tenant API or a proxy for sharing another person's OpenAI API key. Use a private persistent volume, strong independent credentials, TLS for remote access, and bounded image storage and monthly attempts. Never include API keys, personal instance addresses, project files or production logs in public issues or examples.
+Image Studio MCP is designed for a single owner and that owner's authorized projects. It is not a public multi-tenant API or a proxy for sharing another person's provider API key. Use a private persistent volume, strong independent credentials, TLS for remote access, and bounded image storage and monthly attempts. Never include API keys, personal instance addresses, project files or production logs in public issues or examples.
 
 Use the current supported dependency versions. Review release notes and advisory reports before deploying. Enable public image links only if you explicitly need them for non-confidential artifacts.
+
+Each request routes to one explicitly selected or configured default provider; there is no automatic paid fallback. Provider keys are separate server-side secrets. Reference bytes must belong to the authorized project and are sent only to the selected provider. The external provider and its data retention terms remain outside this server's control. FLUX status and signed delivery URLs are constrained to documented HTTPS hosts; no forwarding credentials to delivery URLs and no redirects. Do not treat synthetic verification as a live-provider audit.
 
 ## Reporting an issue
 

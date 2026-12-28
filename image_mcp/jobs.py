@@ -30,9 +30,10 @@ def options(profile, model, args):
 
 
 class Queue:
-    def __init__(self, build, run):
+    def __init__(self, build, run, validate=core.validate):
         self.build = build
         self.run = run
+        self.validate = validate
         self.lock = asyncio.Lock()
         self.jobs = {}
         self.tasks = set()
@@ -60,7 +61,7 @@ class Queue:
                 image = core.decode_images({"data": [{"b64_json": data}]}, replace(req, background=None), None)[0]
                 state["partial_jpeg"] = base64.b64encode(core.make_preview(image)).decode()
             req = replace(req, progress=preview)
-        core.validate(req)
+        self.validate(req)
         return req
 
     async def process(self, state, items, progress):
@@ -91,16 +92,21 @@ class Queue:
         return state
 
 
-def job_tools(mcp, queue):
+def job_tools(mcp, queue, router):
     @mcp.tool()
     def list_profiles() -> str:
-        """Show available presets. Explicit arguments override presets."""
-        return json.dumps(PROFILES)
+        """OpenAI-only presets; explicit arguments override presets. Empty if OpenAI is not configured."""
+        return json.dumps(PROFILES if router.configured("openai") else {})
 
     @mcp.tool()
     def list_models() -> str:
-        """Supported models. Account availability depends on OpenAI permissions."""
-        return json.dumps(core.MODELS)
+        """Models for configured providers only; account permissions may vary."""
+        return json.dumps(router.models())
+
+    @mcp.tool()
+    def list_providers() -> str:
+        """List provider capabilities, exact model IDs and configured status without exposing secrets."""
+        return json.dumps(router.describe())
 
     @mcp.tool()
     async def queue_images(items: list[dict], project: StrictStr = "default", progress: StrictBool = False) -> str:

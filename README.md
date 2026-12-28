@@ -2,7 +2,7 @@
 
 **Your image workspace, available from any compatible AI agent.**
 
-Image Studio MCP is a self-hosted MCP server for generating and editing images with OpenAI's Images API, including GPT Image 2.6 and 2.5 models. Bring the same project library, reference images, repeatable rendering presets and usage controls to your coding assistant or automation workflow.
+Image Studio MCP is a self-hosted MCP server for generating and editing images with four explicitly selectable providers: OpenAI GPT Image, Google Gemini Nano Banana, Grok Imagine, and Black Forest Labs FLUX. Bring the same project library, reference images, repeatable rendering presets and usage controls to your coding assistant or automation workflow.
 
 ![Python 3.12](https://img.shields.io/badge/Python-3.12-3776AB?style=flat-square&logo=python&logoColor=white)
 ![MCP](https://img.shields.io/badge/MCP-Streamable_HTTP-20232A?style=flat-square)
@@ -10,7 +10,7 @@ Image Studio MCP is a self-hosted MCP server for generating and editing images w
 ![Docker](https://img.shields.io/badge/Docker-2496ED?style=flat-square&logo=docker&logoColor=white)
 ![Railway](https://img.shields.io/badge/Railway-131C27?style=flat-square&logo=railway&logoColor=white)
 
-[Why Image Studio MCP](#why-image-studio-mcp) · [Quick start](#quick-start) · [Connect](#connect) · [Examples](#examples) · [Tools](#tools) · [Run locally](#run-locally) · [Configuration](#configuration) · [Railway](#railway) · [Troubleshooting](#troubleshooting)
+[Why Image Studio MCP](#why-image-studio-mcp) · [Providers](#providers) · [Quick start](#quick-start) · [Connect](#connect) · [Examples](#examples) · [Tools](#tools) · [Run locally](#run-locally) · [Configuration](#configuration) · [Railway](#railway) · [Troubleshooting](#troubleshooting)
 
 ## Why Image Studio MCP?
 
@@ -21,9 +21,9 @@ Image Studio MCP brings those capabilities into one service:
 | Capability | Practical benefit |
 | --- | --- |
 | **Shared project library** | Continue a design in another compatible MCP client without losing the source images, original outputs, prompts or settings. |
-| **Project-scoped access** | Give an agent a key for a specific project instead of distributing your OpenAI API key. The owner retains cross-project access. |
-| **Generate and edit** | Start with text or bring your own reference images. Apply masks or transparent markups to guide a targeted edit. |
-| **Repeatable presets** | Use draft, premium, product photography, lifestyle, advertising, social media and infographic profiles, and override individual settings when needed. |
+| **Project-scoped access** | Give an agent a key for a specific project instead of distributing provider API keys. The owner retains cross-project access. |
+| **Generate and edit** | Start with text or bring your own reference images. Apply masks or transparent markups with supported OpenAI models, or use reference images with any configured provider. |
+| **Repeatable presets** | Use OpenAI draft, premium, product photography, lifestyle, advertising, social media and infographic profiles; other providers use their native options. |
 | **Batch workflows** | Queue variations, check progress and retrieve finished results. Cancel unsent work rather than manually issuing every request. |
 | **Originals and previews** | Keep the full-resolution image for publication or production and use compact JPEG previews for review. |
 | **Usage visibility** | Set a shared monthly image-attempt allowance and examine usage, estimated cost and history by project. Failed attempts remain counted. |
@@ -31,9 +31,22 @@ Image Studio MCP brings those capabilities into one service:
 
 Use it with MCP-compatible clients that support Streamable HTTP and the relevant authentication flow. Examples include coding agents such as Claude Code and Cursor. It is also suitable for catalog production, design systems, editorial imagery, social content and scripted creative workflows. Check your client's support for remote MCP, binary content and authentication.
 
-Image Studio MCP is an independent integration, not affiliated with, endorsed by, or sponsored by OpenAI; it is not an official OpenAI product. It uses your own OpenAI API account and paid API usage is billed separately from a ChatGPT subscription. It is not a free image generation service or a public shared API key. It is designed for one owner's private deployment across multiple projects, not a multi-tenant SaaS.
+Image Studio MCP is an independent integration, not affiliated with, endorsed by, or sponsored by OpenAI; it is not an official OpenAI product. It uses your own provider API accounts and paid API usage is billed separately from consumer subscriptions. It is not a free image generation service or a public shared API key. It is designed for one owner's private deployment across multiple projects, not a multi-tenant SaaS.
 
-**Provider support:** This release supports OpenAI only. Additional image providers may be evaluated separately; they are not currently implemented.
+## Providers
+
+Select `provider` (`openai`, `gemini`, `grok`, `flux`) or an exact `model` ID. Each request goes to exactly one configured provider. No fallback, cross-provider retry or automatic sharing of a reference with multiple providers. A mixed queue can explicitly name a different provider for each item.
+
+| Provider | API key | Model IDs | Native options supported by this adapter |
+| --- | --- | --- | --- |
+| [OpenAI](https://developers.openai.com/api/docs/guides/image-generation) | `OPENAI_API_KEY` | `gpt-image-2.6-sunburst`, `gpt-image-2.6-flare`, `gpt-image-2.5-sunburst`, `gpt-image-2.5-flare` | Exact documented size, quality, selected complexity, masks/markup, still images and selected SVG/GIF modes; 1–10 images, up to 16 references. |
+| [Gemini](https://ai.google.dev/gemini-api/docs/image-generation) | `GEMINI_API_KEY` | `gemini-nano-banana-3`, `gemini-nano-banana-2.1` | 1K/2K native aspect ratios and documented sizes within local limits, complexity, transparency on Nano Banana 3, 1 image, up to 14 still references/14 MB inline. |
+| [Grok Imagine](https://docs.x.ai/developers/model-capabilities/images/generation) | `XAI_API_KEY` | `grok-imagine-image-2.0` | `size=auto`, native `aspect_ratio`, `resolution` of `1k`, `1.5k` or `2k`, `quality=low/medium/auto`, 1–10 images, up to 5 still references. |
+| [FLUX.2](https://docs.bfl.ai/flux_2/flux2_overview) | `BFL_API_KEY` | `flux-2-pro`, `flux-2-klein-9b` | `size=auto` or width×height in multiples of 16, up to 4,194,304 pixels and 3840 px longest edge; 1 image, up to 8 or 4 references respectively. |
+
+Only configure the providers you intend to use. `list_models` lists configured providers' model IDs; `list_providers` describes all supported adapters, configuration status and per-model capabilities. A specified provider and model must agree. If neither is specified, `IMAGE_MODEL` or the first configured provider (OpenAI, Gemini, Grok, FLUX in that order) selects the default. No provider key is sent to the MCP client. Unsupported parameters are rejected before reserving attempts. OpenAI presets and progress previews remain OpenAI-only; Gemini, Grok and FLUX return final still PNG/JPEG/WebP (local format conversion when required). No resizing or silent aspect-ratio coercion is performed.
+
+**Verification status:** All providers are integrated against their documented contracts and synthetic responses. Live accounts, paid generations, model availability, output quality and exact provider billing are not yet independently verified. Provider-specific moderation and usage terms apply; the selected provider receives the prompt and reference bytes. Gemini requests `store=false` for the interaction object, which does not guarantee no provider retention. FLUX fetches only its documented delivery URLs without forwarding API keys; signed URLs are not shown to clients. Use `get_history` to inspect the provider and model used.
 
 ## About the project
 
@@ -41,13 +54,13 @@ Image Studio MCP lets a designer create a draft, edit it with reference photos a
 
 | Before you start | What to know |
 | --- | --- |
-| Cost | Generation and editing spend OpenAI credits. The default allowance is 900 image attempts per UTC month across all projects, not a dollar cap. |
-| Privacy | Images require authorization by default. References and prompts are sent to the OpenAI API to perform the requested operation. Review provider and client data policies before using confidential material. |
+| Cost | Generation and editing use credits on the selected provider. The default allowance is 900 image attempts per UTC month across all projects, not a dollar cap. |
+| Privacy | Images require authorization by default. References and prompts are sent only to the API of the selected provider to perform the requested operation. Review provider and client data policies before using confidential material. |
 | Persistence | Images, accounting and sign-ins live on disk. Waiting jobs and partial previews live in memory. |
 
 ## Quick start
 
-**You need:** Git, Docker (or Python 3.12), an OpenAI API account with access to a supported GPT Image model, and a compatible MCP client. API usage is billed separately. Some OpenAI organizations need [verification](https://developers.openai.com/api/docs/guides/image-generation) before image generation works.
+**You need:** Git, Docker (or Python 3.12), at least one supported provider API account with image model access, and a compatible MCP client. API usage is billed separately. Some OpenAI organizations need [verification](https://developers.openai.com/api/docs/guides/image-generation) before image generation works.
 
 1. Download the repository:
 
@@ -56,12 +69,12 @@ Image Studio MCP lets a designer create a draft, edit it with reference photos a
    cd image-studio-mcp
    ```
 
-2. Copy `.env.example` to `.env` (PowerShell: `Copy-Item .env.example .env`; bash: `cp .env.example .env`). In a private editor, set `OPENAI_API_KEY` and a unique, random `IMAGE_MCP_TOKEN` of at least 32 characters. Generate a password locally with `python -c "import secrets; print(secrets.token_urlsafe(32))"` if Python is installed. Never commit `.env`.
+2. Copy `.env.example` to `.env` (PowerShell: `Copy-Item .env.example .env`; bash: `cp .env.example .env`). In a private editor, set at least one of the four provider API keys and a unique, random `IMAGE_MCP_TOKEN` of at least 32 characters. Generate a password locally with `python -c "import secrets; print(secrets.token_urlsafe(32))"` if Python is installed. Never commit `.env`.
 3. Follow [Docker](#docker) for the easiest local setup, or [Run locally](#run-locally) for Python. For a remote agent, deploy to your own HTTPS host or [Railway](#railway).
-4. Check `GET /health`, then follow [Connect](#connect). Ask your agent to run `list_models`, `list_profiles`, and `get_budget`; these calls do not generate paid images.
+4. Check `GET /health`, then follow [Connect](#connect). Ask your agent to run `list_models`, `list_providers`, `list_profiles`, and `get_budget`; these calls do not generate paid images.
 5. Start with one draft image, review the result, then use an existing image reference to edit it or queue variations.
 
-> A deployment is a private workspace for its owner and authorized projects, not a publicly shared service. Every user runs their own instance and supplies their own OpenAI key. Localhost is accessible only to clients on the same machine; cloud clients need a reachable HTTPS endpoint.
+> A deployment is a private workspace for its owner and authorized projects, not a publicly shared service. Every user runs their own instance and supplies their own provider key(s). Localhost is accessible only to clients on the same machine; cloud clients need a reachable HTTPS endpoint.
 
 ## Connect
 
@@ -74,9 +87,9 @@ Deploy your own instance first, then add a remote **Streamable HTTP** server to 
 | Owner sign-in | Choose OAuth and enter the connector password on the server's login page. |
 | Project client | Set `Authorization: Bearer <project-secret>` in the client's private header settings. |
 
-Keep the OpenAI API key on the server. Never paste credentials into prompts or URLs. A self-hosted instance uses its own public origin followed by `/mcp`. Image originals and previews are private by default. Fetch them with the same authorized Bearer credential or using a compatible authenticated client. The MCP response includes a raster preview. If a chat client cannot display an authenticated URL, use the returned preview content rather than exposing the library.
+Keep provider API keys on the server. Never paste credentials into prompts or URLs. A self-hosted instance uses its own public origin followed by `/mcp`. Image originals and previews are private by default. Fetch them with the same authorized Bearer credential or using a compatible authenticated client. The MCP response includes a raster preview. If a chat client cannot display an authenticated URL, use the returned preview content rather than exposing the library.
 
-**Check the connection without spending credits.** Ask the client to call `list_models`, `list_profiles` and `get_budget`. The first two show what this server supports. OpenAI account permissions still apply. The last reports the shared allowance, including remaining attempts.
+**Check the connection without spending credits.** Ask the client to call `list_models`, `list_providers`, `list_profiles` and `get_budget`. The first three show what this server supports. Provider account permissions still apply. The last reports the shared allowance, including remaining attempts.
 
 ### Client setup examples
 
@@ -166,11 +179,28 @@ Call `queue_images`. This example requests two paid images. The project belongs 
 
 Pass the returned ID as `job` to `get_job` or `cancel_job`. With progress enabled, poll for `partial_jpeg`, a base64 preview. The provider may send up to three previews for a single new PNG, JPEG or WebP. Edits and multi-image items require progress off.
 
+### Choose another provider
+
+The same `generate_image` / `edit_image` tools work with different configured providers. For cross-provider editing, reference an existing image from the same authorized project; explicitly choose the new provider. For example, call `generate_image` with:
+
+```json
+{"project":"catalog","provider":"gemini","model":"gemini-nano-banana-3","prompt":"A cream rattan chair in a sunlit studio","aspect_ratio":"1:1","resolution":"1K"}
+```
+
+Then use `edit_image` with the returned original link (replace the placeholder):
+
+```json
+{"project":"catalog","provider":"grok","model":"grok-imagine-image-2.0","prompt":"Change the background to a neutral terrace, keep the chair shape","images":["<original link>"],"aspect_ratio":"1:1","resolution":"1k"}
+```
+
+A FLUX example: `{"provider":"flux","model":"flux-2-pro","prompt":"An editorial product image","size":"1024x1024"}`. The provider selection is explicit; creating an image in a different provider incurs a separate charge. Do not send customer assets to another provider without authorization.
+
 ## Tools
 
 | Tool | Inputs and result |
 | --- | --- |
-| `list_models` | List the four model names accepted by the server. |
+| `list_models` | List the supported model IDs for configured providers. |
+| `list_providers` | Discover all adapter capabilities and configured status without exposing secrets. |
 | `list_profiles` | Inspect the seven presets and their exact settings. |
 | `generate_image` | Supply a required `prompt` of up to 32,000 characters and optional rendering settings. |
 | `upload_image` | Import a still PNG, JPEG or WebP as `data`. Returns an original link. |
@@ -189,7 +219,7 @@ Pass the returned ID as `job` to `get_job` or `cancel_job`. With progress enable
 
 Only delete files or revoke access after explicit confirmation. Clients may retain copies they already downloaded.
 
-### Profiles
+### OpenAI profiles
 
 Explicit arguments override profile settings. Other fields use server or provider defaults.
 
@@ -203,7 +233,7 @@ Explicit arguments override profile settings. Other fields use server or provide
 | `advertising` | 1920x1088 | high | |
 | `infographic` | 1024x1536 | high | High complexity |
 
-### Rendering options
+### OpenAI rendering options
 
 | Option | Values |
 | --- | --- |
@@ -228,7 +258,7 @@ For edits, supply 1-16 still PNG, JPEG or WebP links or filenames from the same 
 flowchart LR
     Client[MCP client] -->|OAuth or Bearer| Server[Image Studio MCP]
     Server -->|Reserve attempts| Ledger[(SQLite)]
-    Server -->|Generate or edit| API[OpenAI Images API]
+    Server -->|Explicit provider routing| API[OpenAI / Gemini / Grok / FLUX]
     API -->|Image data and usage| Server
     Server -->|Originals and previews| Volume[Persistent volume]
     Server -->|Links and previews| Client
@@ -271,7 +301,7 @@ if ($LASTEXITCODE -eq 0 -and -not (Test-Path -LiteralPath .env)) {
 }
 ```
 
-Fill in the two required values in your private editor. Use one unquoted `NAME=value` per line. The application reads process variables. This PowerShell block loads the template's simple format into the current session and binds the server to loopback.
+Fill in the owner credential and at least one provider key in your private editor. Use one unquoted `NAME=value` per line. The application reads process variables. This PowerShell block loads the template's simple format into the current session and binds the server to loopback.
 
 ```powershell
 foreach ($line in Get-Content -LiteralPath .env -Encoding UTF8) {
@@ -303,7 +333,7 @@ python3.12 -m venv .venv
 .venv/bin/python -m pytest -q
 ```
 
-Copy `.env.example` to `.env` if it does not exist, fill in both required values in a private editor, and use the same simple `NAME=value` format as above. Load only assignment lines as literal values (no shell evaluation):
+Copy `.env.example` to `.env` if it does not exist, fill in the owner credential and at least one provider key in a private editor, and use the same simple `NAME=value` format as above. Load only assignment lines as literal values (no shell evaluation):
 
 ```bash
 while IFS= read -r line || [ -n "$line" ]; do
@@ -329,7 +359,7 @@ docker run --rm --name image-mcp --env-file .env \
   -p 127.0.0.1:8000:8000 -v image-mcp-data:/data image-mcp:local
 ```
 
-For remote clients, use an HTTPS origin you control. Do not expose the container directly on an untrusted network. Never share your owner password, project secrets or OpenAI key in chat or source control. The container runs as non-root UID/GID 10001. A pre-existing volume must be writable by that user. Back up your private data and verify the volume permissions before migrating an existing deployment. Never change permissions on unrelated host directories.
+For remote clients, use an HTTPS origin you control. Do not expose the container directly on an untrusted network. Never share your owner password, project secrets or provider API keys in chat or source control. The container runs as non-root UID/GID 10001. A pre-existing volume must be writable by that user. Back up your private data and verify the volume permissions before migrating an existing deployment. Never change permissions on unrelated host directories.
 
 ## Configuration
 
@@ -338,8 +368,11 @@ Use [.env.example](.env.example) locally or the service's **Variables** tab on R
 | Variable | Required or default | Purpose |
 | --- | --- | --- |
 | `IMAGE_MCP_TOKEN` | Required | Random owner password of at least 32 characters. Also accepted as the owner bearer credential. |
-| `OPENAI_API_KEY` | Required | Server-side key for the OpenAI project that pays for requests. |
-| `IMAGE_MODEL` | `gpt-image-2.6-sunburst` | Default when neither a request nor a profile selects a model. |
+| `OPENAI_API_KEY` | Optional (at least one provider key required) | OpenAI image requests. |
+| `GEMINI_API_KEY` | Optional | Google Gemini image requests. |
+| `XAI_API_KEY` | Optional | Grok Imagine image requests. |
+| `BFL_API_KEY` | Optional | Black Forest Labs FLUX image requests. |
+| `IMAGE_MODEL` | First configured provider model | Optional exact model ID to override the default; its provider must have a key. OpenAI default remains `gpt-image-2.6-sunburst` when configured. |
 | `MONTHLY_LIMIT` | `900` | Positive integer shared across projects. The retired `DAILY_LIMIT` is ignored. |
 | `DATA_DIR` | `data` | Root for persistent state. Set to `/data` on Railway. |
 | `PROJECT_KEY_HASHES` | `{}` | JSON mapping of project names to unique SHA-256 hex digests. |
@@ -368,13 +401,13 @@ The service normalizes uploaded images and removes metadata. It is not a guarant
 
 A request for three images reserves three units before dispatch. With two units left, the server refuses the entire request. Failed and interrupted attempts remain counted. Uploads consume zero units. Crossing 80% triggers a warning in the response and server logs.
 
-The estimate for supported GPT Image 2.5 and 2.6 models uses USD 5 per million text input tokens, 8 per million image input tokens and 30 per million output tokens before discounts. Calls with missing usage details appear as unpriced. The attempt allowance does not guarantee a monetary ceiling. Check [OpenAI pricing](https://developers.openai.com/api/docs/pricing) and your billing dashboard for actual charges.
+The estimate for supported GPT Image 2.5 and 2.6 models uses USD 5 per million text input tokens, 8 per million image input tokens and 30 per million output tokens before discounts. Calls with missing usage details appear as unpriced. Grok uses provider-reported USD ticks when present (10^10 ticks per USD); FLUX uses reported settled credits (USD 0.01 per credit). Gemini usage is recorded but not converted to USD; such calls remain unpriced, never free. `get_usage` includes a per-provider breakdown. The shared attempt allowance is not a monetary ceiling. Check each provider's actual billing dashboard.
 
 ## Railway
 
 1. Connect the GitHub repository and select the intended release branch. A deployment can restart the service, so finish active batches first.
 2. Use the [Dockerfile](Dockerfile) and [railway.json](railway.json). Run one replica and one process. The queue and OAuth cache are process-local. Keep the volume private and use HTTPS.
-3. Attach a persistent volume at `/data`. Set `DATA_DIR=/data` and both required secrets. Railway's `RAILWAY_VOLUME_MOUNT_PATH` lets the server reject a data directory outside the mount.
+3. Attach a persistent volume at `/data`. Set `DATA_DIR=/data` and the owner credential plus at least one provider key. Railway's `RAILWAY_VOLUME_MOUNT_PATH` lets the server reject a data directory outside the mount.
 4. Enable a public HTTPS domain. For a custom origin, set `PUBLIC_BASE_URL` to that origin. Deploy and check `GET /health` for HTTP 200 and `ok`.
 5. Check that unauthenticated `POST /mcp` returns 401. Connect with OAuth or Bearer and call `get_budget` before sending a paid request.
 
@@ -389,7 +422,7 @@ Back up the full volume before migrations or rollback. For an existing installat
 
 ## Security and verification
 
-The test suite uses synthetic images and fake provider responses, so it does not spend API credits. It checks request validation, per-project access, OAuth revocation, storage accounting, file lifecycle and the image API boundary. See [CI](.github/workflows/ci.yml) and [security reporting](SECURITY.md). Real provider capabilities depend on your account, model access and the current OpenAI API.
+The test suite uses synthetic images and fake provider responses, so it does not spend API credits. It checks request validation, per-project access, OAuth revocation, storage accounting, file lifecycle and the image API boundary. See [CI](.github/workflows/ci.yml) and [security reporting](SECURITY.md). Real provider capabilities depend on your account, model access and the current provider APIs.
 
 Before sharing or deploying, configure a strong random owner credential, project-specific keys where needed, a private persistent volume, TLS, and reasonable usage and storage limits. The default installation is for one trusted owner and its authorized projects. The provider response and partial stream also have a bounded response size. On a restart, the service reconciles interrupted file writes using pending-file records and preserves unrelated legacy files.
 
@@ -398,11 +431,11 @@ Before sharing or deploying, configure a strong random owner credential, project
 | Symptom | What to check |
 | --- | --- |
 | Health works but the client gets 401 | Use the full `/mcp` endpoint. Reconnect OAuth or check the bearer secret. Health is public. |
-| The client shows only two tools | Refresh tool discovery or reconnect. This release exposes 16 tools. |
+| The client shows only two tools | Refresh tool discovery or reconnect. This release exposes 17 tools. |
 | The image URL returns 404 or does not show in chat | Retrieve it with an authorized Bearer credential or use the preview attached to the MCP response. |
 | Storage limit reached | Inspect project storage and remove unneeded tracked files only after confirmation, or deliberately raise the configured limit. |
 | An edit cannot find an image | Use a raster link from the same server and project. Upload external photos first. |
-| A profile rejects complexity | Choose a 2.6 model for a profile that sets complexity. |
+| A provider rejects an option | Look up `list_providers`; OpenAI presets and OpenAI-specific options are not automatically translated. |
 | A batch stopped | Inspect `get_job` and `get_history`. One failed item stops the batch. Check completed results before resubmitting. |
 | A job disappeared after deployment | The queue keeps up to 64 jobs in memory, including up to eight active batches. One batch runs at a time. Restarts clear jobs without replay. |
 | Monthly allowance reached | Check `get_budget` and `get_usage`. The allowance resets at the next UTC month. Deleting files does not refund attempts. |

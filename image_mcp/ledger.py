@@ -1,5 +1,6 @@
 """Single-volume accounting. External request IDs are metadata, never local keys."""
 import json
+import math
 import sqlite3
 from contextlib import contextmanager
 from datetime import datetime, timezone
@@ -13,6 +14,15 @@ WARNING_PERCENT = 80
 
 def estimate(model, usage):
     """Standard USD estimate before cache discounts. Never report missing data as free."""
+    from . import provider_grok, provider_flux
+    if model in provider_grok.MODELS:
+        ticks = usage.get("cost_in_usd_ticks")
+        return ticks / 10**10 if type(ticks) is int and 0 <= ticks <= 10**18 else None
+    if model in provider_flux.MODELS:
+        credits = usage.get("cost_credits")
+        if type(credits) in (int, float) and 0 <= credits <= 10**9 and math.isfinite(credits):
+            return credits * 0.01
+        return None
     details = usage.get("input_tokens_details") or {}
     if model not in MODELS or not isinstance(details, dict) or not {"text_tokens", "image_tokens"} <= details.keys():
         return None
@@ -132,7 +142,21 @@ class Ledger:
                 SELECT count(*) calls, coalesce(sum(units),0) attempted_images,
                 coalesce(sum(cost),0) estimated_usd, count(*)-count(cost) unpriced_calls
                 FROM events WHERE units>0 AND created LIKE ? AND project=?""", (month()+"%", project)).fetchone()
-            return dict(row)
+            totals = dict(row)
+            if totals['calls'] and totals['calls'] == totals['unpriced_calls']:
+                totals['estimated_usd'] = None
+            grouped = db.execute("""
+                SELECT coalesce(json_extract(settings,'$.provider'),'openai') provider,
+                       count(*) calls, coalesce(sum(units),0) attempted_images,
+                       coalesce(sum(cost),0) estimated_usd, count(*)-count(cost) unpriced_calls
+                FROM events WHERE units>0 AND created LIKE ? AND project=? GROUP BY provider
+                """, (month()+"%", project)).fetchall()
+            totals["by_provider"] = {record["provider"]: {key: record[key] for key in record.keys() if key != "provider"}
+                                     for record in grouped}
+            for group in totals["by_provider"].values():
+                if group['calls'] == group['unpriced_calls']:
+                    group['estimated_usd'] = None
+            return totals
 
     def history(self, project, limit, offset):
         with self.db() as db:

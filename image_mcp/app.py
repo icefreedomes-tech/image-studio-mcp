@@ -11,7 +11,7 @@ import re
 import secrets
 import threading
 from collections.abc import Callable
-from dataclasses import dataclass, fields
+from dataclasses import dataclass, field, fields
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Literal, Optional
@@ -26,7 +26,7 @@ from starlette.applications import Starlette
 from starlette.requests import Request
 from starlette.responses import FileResponse, PlainTextResponse, Response
 
-from . import core
+from . import core, router as routing
 from .ledger import Ledger, DEFAULT_LIMIT, WARNING_PERCENT, estimate
 from .jobs import Queue, job_tools, options
 from .library import access, library_tools
@@ -60,8 +60,8 @@ class ConfigError(Exception):
 
 @dataclass(frozen=True)
 class Config:
-    token: str
-    openai_api_key: str
+    token: str = field(repr=False)
+    openai_api_key: str = field(repr=False)
     data_dir: Path
     public_base_url: str
     monthly_limit: int = DEFAULT_LIMIT
@@ -69,6 +69,14 @@ class Config:
     public_links: bool = False
     storage_limit_bytes: int = 1024**3
     max_body_bytes: int = 20 * 1024**2
+    gemini_api_key: str = field(default='', repr=False)
+    xai_api_key: str = field(default='', repr=False)
+    bfl_api_key: str = field(default='', repr=False)
+
+    @property
+    def provider_keys(self):
+        return {'openai': self.openai_api_key, 'gemini': self.gemini_api_key,
+                'grok': self.xai_api_key, 'flux': self.bfl_api_key}
 
     @property
     def image_dir(self) -> Path:
@@ -85,9 +93,16 @@ class Config:
         token = env.get("IMAGE_MCP_TOKEN", "")
         if len(token) < MIN_TOKEN_LENGTH:
             raise ConfigError(f"IMAGE_MCP_TOKEN must be at least {MIN_TOKEN_LENGTH} characters")
-        api_key = env.get("OPENAI_API_KEY", "")
-        if not api_key:
-            raise ConfigError("OPENAI_API_KEY is not set")
+        keys = {"openai": env.get("OPENAI_API_KEY", "").strip(),
+                "gemini": env.get("GEMINI_API_KEY", "").strip(),
+                "grok": env.get("XAI_API_KEY", "").strip(),
+                "flux": env.get("BFL_API_KEY", "").strip()}
+        if any("\r" in key or "\n" in key for key in keys.values()):
+            raise ConfigError("provider credentials cannot contain line breaks")
+        try:
+            model = routing.default_model(keys, env.get("IMAGE_MODEL"))
+        except core.ImageError as error:
+            raise ConfigError(str(error)) from error
 
         base_url = env.get("PUBLIC_BASE_URL", "")
         if not base_url and env.get("RAILWAY_PUBLIC_DOMAIN"):
@@ -115,11 +130,12 @@ class Config:
             raise ConfigError("limits must be positive and IMAGE_MCP_PUBLIC_LINKS true or false")
         return cls(
             token=token,
-            openai_api_key=api_key,
+            openai_api_key=keys["openai"],
             data_dir=Path(env.get("DATA_DIR", "data")),
             public_base_url=base_url.rstrip("/"),
             monthly_limit=monthly_limit,
-            model=env.get("IMAGE_MODEL") or DEFAULT_MODEL,
+            model=model,
+            gemini_api_key=keys['gemini'], xai_api_key=keys['grok'], bfl_api_key=keys['flux'],
             public_links=public_links == "true", storage_limit_bytes=storage_limit, max_body_bytes=body_limit,
         )
 
@@ -226,6 +242,7 @@ def _summary(config: Config, request: core.ImageRequest, saved: list[tuple[str, 
     lines += [
         "",
         f"Requested size: {request.size}, model: {request.model}, format: {request.output_format}",
+        f"Provider: {request.provider or 'openai'}; aspect ratio: {request.aspect_ratio or 'default'}; resolution: {request.resolution or 'default'}",
         f"Request id: {generation.request_id or 'n/a'}",
         f"UTC month: {budget.budget()['used']} of {config.monthly_limit}",
     ]
@@ -233,11 +250,12 @@ def _summary(config: Config, request: core.ImageRequest, saved: list[tuple[str, 
 
 
 def build_mcp(config: Config, generator: Generator) -> MCPServer:
+    router = routing.Router(config.provider_keys, config.model, generator)
     provider = SingleUserOAuthProvider(config.token, config.oauth_state_file, config.public_base_url)
     mcp = MCPServer(
         "Image Studio MCP",
         instructions=(
-            "Generates and edits pictures with OpenAI's GPT Image models. Each call costs "
+            "Generates and edits pictures via configured providers. Choose a provider/model with list_providers; never switch providers automatically. Each call costs "
             "money, so generate once per request and ask before making variations or "
             "raising quality, size or n. Show the user every attached preview and the original link. "
             + ("Use Markdown images for shared previews." if config.public_links else
@@ -294,8 +312,13 @@ def build_mcp(config: Config, generator: Generator) -> MCPServer:
                 raise ValueError("unknown project image")
             return load_reference(config, link, role)
 
-        chosen = options(profile, config.model, args)
-        chosen["size"] = core.canonical_size(chosen.get("size", "auto"))
+        name, selected_model = router.resolve(args.get("provider"), args.get("model"))
+        if name != "openai" and profile is not None:
+            raise core.ImageError("presets currently support OpenAI only; choose native provider options explicitly")
+        chosen = options(profile, selected_model, args)
+        chosen["provider"], chosen["model"] = router.resolve(name, chosen["model"])
+        if name == "openai":
+            chosen["size"] = core.canonical_size(chosen.get("size", "auto"))
         return core.ImageRequest(
             prompt=prompt, **chosen,
             references=tuple(ref(link, "image") for link in images or []),
@@ -335,7 +358,7 @@ def build_mcp(config: Config, generator: Generator) -> MCPServer:
     gate = asyncio.Semaphore(2)
 
     async def run(request: core.ImageRequest, project: str, state=None) -> Content:
-        core.validate(request)
+        router.validate(request)
         settings = {f.name: getattr(request, f.name) for f in fields(request)
                     if f.name not in ("references", "mask", "markup", "progress")}
         settings["images"] = [ref.filename for ref in request.references]
@@ -353,7 +376,7 @@ def build_mcp(config: Config, generator: Generator) -> MCPServer:
                 log.warning(warning)
             cost = None
             try:
-                generation = await asyncio.to_thread(generator, config.openai_api_key, request)
+                generation = await asyncio.to_thread(router.generate, request)
                 if len(generation.images) != request.n:
                     raise core.ImageError("unexpected image count")
                 cost = estimate(request.model, generation.usage)
@@ -368,12 +391,15 @@ def build_mcp(config: Config, generator: Generator) -> MCPServer:
             summary += f"\nEstimated USD: {cost:.6f}"
         return [TextContent(type="text", text=summary + "\n" + warning), *previews]
 
-    job_tools(mcp, Queue(build, run))
+    job_tools(mcp, Queue(build, run, router.validate), router)
 
     @mcp.tool()
     async def generate_image(
         prompt: StrictStr,
         model: Optional[StrictStr] = None,
+        provider: Optional[StrictStr] = None,
+        aspect_ratio: Optional[StrictStr] = None,
+        resolution: Optional[StrictStr] = None,
         size: Optional[StrictStr] = None,
         quality: Optional[Quality] = None,
         complexity: Optional[Complexity] = None,
@@ -392,6 +418,9 @@ def build_mcp(config: Config, generator: Generator) -> MCPServer:
         prompt: a full description of the picture - subject, setting, composition,
             light, style. Text that must appear in the image goes in quotes.
         project: lowercase project slug. profile: a preset from list_profiles.
+        provider: openai, gemini, grok or flux; omit to route by model or server default.
+        aspect_ratio and resolution: provider-native options; inspect list_providers.
+        The following size/quality/format details apply to OpenAI only; other providers reject unsupported fields.
         model: gpt-image-2.6-sunburst (the server default unless IMAGE_MODEL says
             otherwise), gpt-image-2.6-flare, gpt-image-2.5-sunburst or
             gpt-image-2.5-flare. Sunburst is the top quality line; Flare is faster
@@ -426,6 +455,9 @@ def build_mcp(config: Config, generator: Generator) -> MCPServer:
         mask: Optional[StrictStr] = None,
         markup: Optional[StrictStr] = None,
         model: Optional[StrictStr] = None,
+        provider: Optional[StrictStr] = None,
+        aspect_ratio: Optional[StrictStr] = None,
+        resolution: Optional[StrictStr] = None,
         size: Optional[StrictStr] = None,
         quality: Optional[Quality] = None,
         complexity: Optional[Complexity] = None,

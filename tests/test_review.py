@@ -123,5 +123,5 @@ def test_release_health(tmp_path):
         response = client.post("/mcp", headers={**__import__("test_app").MCP_HEADERS, **bearer(PASSWORD)},
                                json={"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}})
         tools = response.json()["result"]["tools"]
-        assert len(tools) == 16
+        assert len(tools) == 17
         assert all(t["name"] in open("README.md", encoding="utf-8").read() for t in tools)

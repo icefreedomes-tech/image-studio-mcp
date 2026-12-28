@@ -101,6 +101,9 @@ class ImageRequest:
     mask: Optional[Reference] = None
     markup: Optional[Reference] = None
     progress: Optional[Callable[[str], None]] = None
+    provider: Optional[str] = None
+    aspect_ratio: Optional[str] = None
+    resolution: Optional[str] = None
 
     @property
     def is_edit(self) -> bool:
@@ -235,6 +238,8 @@ def validate(request: ImageRequest) -> tuple[int, int] | None:
 
     if not isinstance(request.prompt, str) or not request.prompt.strip() or len(request.prompt) > 32000:
         raise ImageError("prompt must not be empty and must contain at most 32000 characters")
+    if request.provider not in (None, "openai") or request.aspect_ratio is not None or request.resolution is not None:
+        raise ImageError('OpenAI requires its native size options and provider openai')
     _choice("model", request.model, MODELS)
     if len(request.references) > MAX_REFERENCES:
         raise ImageError("at most 16 references")
