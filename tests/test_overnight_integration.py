@@ -151,3 +151,49 @@ def test_disconnected_mcp_request_finishes_paid_work_once(tmp_path):
                 assert len(calls)==1 and ledger.budget()["used"]==1
                 assert entries[0]["status"]=="done" and entries[0]["result"]["images"]
     asyncio.run(scenario())
+
+
+def test_concurrent_uploads_normalize_one_at_a_time(tmp_path, monkeypatch):
+    from image_mcp import library
+    old=library.uploaded
+    started,release=threading.Event(),threading.Event()
+    calls=[]
+    def blocked(data):
+        calls.append(data)
+        if len(calls)==1:
+            started.set(); assert release.wait(5)
+        return old(data)
+    monkeypatch.setattr(library,"uploaded",blocked)
+    cfg=make_config(tmp_path)
+    app=build_app(cfg,FakeGenerator())
+    image=base64.b64encode(fake_image("png",32,32,False).data).decode()
+    async def scenario():
+        async with app.router.lifespan_context(app):
+            async with httpx.AsyncClient(base_url=BASE,transport=httpx.ASGITransport(app=app)) as client:
+                body={"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"upload_image","arguments":{"data":image}}}
+                headers={**bearer(PASSWORD),"Accept":"application/json,text/event-stream","Content-Type":"application/json"}
+                first=asyncio.create_task(client.post("/mcp",json=body,headers=headers))
+                assert await asyncio.to_thread(started.wait,3)
+                second=asyncio.create_task(client.post("/mcp",json=body,headers=headers))
+                try:
+                    await asyncio.sleep(.05)
+                    assert len(calls)==1
+                finally:
+                    release.set()
+                for response in await asyncio.gather(first,second):
+                    assert not response.json()["result"]["isError"]
+                assert len(calls)==2
+                ledger=Ledger(cfg.data_dir,cfg.monthly_limit)
+                assert ledger.budget()["used"]==0 and len(ledger.files("default"))==2
+    asyncio.run(scenario())
+
+
+def test_openai_estimate_preserves_unknown_svg_and_nonimage_output_cost():
+    from image_mcp.ledger import estimate
+    usage={"input_tokens_details":{"text_tokens":10,"image_tokens":20}, "output_tokens":100}
+    value=estimate(core.MODELS[0],usage)
+    assert value==pytest.approx(.00321)
+    assert estimate(core.MODELS[0],{**usage,"svg_usage":{"output_tokens":50}}) is None
+    assert estimate(core.MODELS[0],{**usage,"output_tokens_details":{"image_tokens":99,"text_tokens":1}}) is None
+    assert estimate(core.MODELS[0],{**usage,"output_tokens_details":{"image_tokens":99,"text_tokens":0}}) is None
+    assert estimate(core.MODELS[0],{**usage,"output_tokens_details":{"image_tokens":100,"text_tokens":0}})==value

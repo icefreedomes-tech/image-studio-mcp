@@ -57,6 +57,7 @@ TRANSPARENT_FORMATS = ("png", "webp")
 # The server's own cap per call, so one request cannot burn the monthly budget.
 MAX_IMAGES_PER_CALL = 10
 GIF_FRAMES = (2, 16)
+GIF_DEFAULT_FRAMES = 9
 GIF_FRAME_MS = (20, 2000)
 # Local processing limit, not a claimed provider limit.
 MAX_GIF_TOTAL_PIXELS = 64_000_000
@@ -298,8 +299,9 @@ def validate(request: ImageRequest) -> tuple[int, int] | None:
 
     _validate_mask(request)
     expected = check_size(request.size)
-    if fmt == "gif" and expected is not None and request.frame_count is not None:
-        if expected[0] * expected[1] * request.frame_count * request.n > MAX_GIF_TOTAL_PIXELS:
+    if fmt == "gif" and expected is not None:
+        frame_count = request.frame_count or GIF_DEFAULT_FRAMES
+        if expected[0] * expected[1] * frame_count * request.n > MAX_GIF_TOTAL_PIXELS:
             raise ImageError("GIF exceeds local cumulative pixel limit")
     return expected
 
@@ -331,6 +333,8 @@ def generation_body(request: ImageRequest) -> dict[str, Any]:
         value = getattr(request, name)
         if value is not None:
             body[name] = value
+    if request.output_format == "gif":
+        body.setdefault('frame_count', GIF_DEFAULT_FRAMES)
     return body
 
 
@@ -507,7 +511,7 @@ def _decode_raster(data: bytes, fmt: str, expected: tuple[int, int] | None, requ
                 _validate_alpha(image, request.background)
             frames = getattr(image, "n_frames", 1)
             if fmt == "gif":
-                if not GIF_FRAMES[0] <= frames <= GIF_FRAMES[1] or (request.frame_count and frames != request.frame_count):
+                if not GIF_FRAMES[0] <= frames <= GIF_FRAMES[1] or frames != (request.frame_count or GIF_DEFAULT_FRAMES):
                     raise ImageError("GIF frame count differs from requested animation")
                 if image.width * image.height * frames > MAX_GIF_TOTAL_PIXELS:
                     raise ImageError("GIF exceeds local cumulative pixel limit")

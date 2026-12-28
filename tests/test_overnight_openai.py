@@ -110,7 +110,7 @@ def test_local_gif_pixel_limit_preflight_and_response(monkeypatch):
     frames[0].save(out, format="GIF", save_all=True, append_images=frames[1:], duration=100)
     monkeypatch.setattr(core, "MAX_GIF_TOTAL_PIXELS", 1000)
     with pytest.raises(core.ImageError, match="cumulative"):
-        core._decode_raster(out.getvalue(), "gif", None, request(output_format="gif"))
+        core._decode_raster(out.getvalue(), "gif", None, request(output_format="gif", frame_count=3))
 
 @pytest.mark.parametrize("event", [b"data: not json", b"data: []", b'data: {"type":"error","message":"dummy"}'])
 def test_stream_invalid_event_never_reflects_raw_diagnostics(event):
@@ -144,6 +144,20 @@ def test_gif_local_bound_sums_actual_frames_across_multiple_outputs(monkeypatch)
     frames[0].save(out, format="GIF", save_all=True, append_images=frames[1:], duration=100)
     encoded = base64.b64encode(out.getvalue()).decode()
     monkeypatch.setattr(core, "MAX_GIF_TOTAL_PIXELS", 1000)
-    core.decode_images({"data": [{"b64_json": encoded}]}, request(output_format="gif"), None)
+    core.decode_images({"data": [{"b64_json": encoded}]}, request(output_format="gif", frame_count=3), None)
     with pytest.raises(core.ImageError, match="cumulative"):
-        core.decode_images({"data": [{"b64_json": encoded}] * 2}, request(output_format="gif", n=2), None)
+        core.decode_images({"data": [{"b64_json": encoded}] * 2}, request(output_format="gif", n=2, frame_count=3), None)
+
+
+def test_omitted_gif_count_is_documented_default_preflight_and_wire():
+    with pytest.raises(core.ImageError, match="cumulative"):
+        core.validate(request(output_format="gif", size="3840x2160"))
+    assert core.generation_body(request(output_format="gif"))["frame_count"] == 9
+    assert core.validate(request(output_format="gif", size="1024x1024")) == (1024, 1024)
+    out = io.BytesIO()
+    frames = [Image.new("RGB", (16,16), (i*23, i*11, i*13)) for i in range(9)]
+    frames[0].save(out,format="GIF",save_all=True,append_images=frames[1:],duration=200)
+    decoded = core._decode_raster(out.getvalue(),"gif",None,request(output_format="gif"))
+    assert decoded.extension == "gif"
+    with pytest.raises(core.ImageError,match="frame count"):
+        core._decode_raster(out.getvalue(),"gif",None,request(output_format="gif",frame_count=4))

@@ -62,6 +62,8 @@ Image Studio MCP lets a designer create a draft, edit it with reference photos a
 
 **You need:** Git, Docker (or Python 3.12), at least one supported provider API account with image model access, and a compatible MCP client. API usage is billed separately. Some OpenAI organizations need [verification](https://developers.openai.com/api/docs/guides/image-generation) before image generation works.
 
+Obtain your own API credentials using the official onboarding instructions: [OpenAI](https://developers.openai.com/api/docs/quickstart), [Gemini](https://aistudio.google.com/docs/get-started), [Grok](https://docs.grok.com/developers/quickstart), [Black Forest Labs](https://docs.us.bfl.ai/quick_start/get_started). The provider documentation examples are placeholders, not public sandbox credentials. No sanctioned shared image API test keys were documented in this audit. Offline synthetic tests require no paid credentials.
+
 1. Download the repository:
 
    ```bash
@@ -139,12 +141,13 @@ Call `generate_image` once. The result includes a full-size link and a JPEG prev
 ```json
 {
   "project": "catalog",
+  "provider": "openai",
   "profile": "draft",
   "prompt": "A woven armchair in a sunlit reading corner, warm plaster walls, full chair visible."
 }
 ```
 
-### Edit a product photograph
+### Edit a product photograph (OpenAI markup)
 
 1. Call `upload_image` with `project` set to `catalog` and `data` set to the raw base64 of the photograph. Omit the data URL prefix.
 2. Upload a transparent PNG overlay of the same dimensions to the same project. Draw on it to indicate the area to change.
@@ -155,6 +158,7 @@ Call `generate_image` once. The result includes a full-size link and a JPEG prev
   "project": "catalog",
   "images": ["<original-photo-url>"],
   "markup": "<overlay-url>",
+  "provider": "openai",
   "profile": "product_interior",
   "prompt": "Replace the marked wall with warm ivory plaster. Preserve the chair, weave and floor contact."
 }
@@ -162,7 +166,7 @@ Call `generate_image` once. The result includes a full-size link and a JPEG prev
 
 Compare the result with the original before publishing. A profile controls rendering settings. It cannot guarantee exact product geometry.
 
-### Queue two variations
+### Queue two variations (OpenAI partial previews)
 
 Call `queue_images`. This example requests two paid images. The project belongs on the batch, outside `items`.
 
@@ -171,8 +175,8 @@ Call `queue_images`. This example requests two paid images. The project belongs 
   "project": "catalog",
   "progress": true,
   "items": [
-    {"profile": "draft", "prompt": "A shaded terrace at sunrise."},
-    {"profile": "draft", "prompt": "The same type of terrace in soft evening light."}
+    {"provider":"openai", "profile": "draft", "prompt": "A shaded terrace at sunrise."},
+    {"provider":"openai", "profile": "draft", "prompt": "The same type of terrace in soft evening light."}
   ]
 }
 ```
@@ -247,7 +251,7 @@ Explicit arguments override profile settings. Other fields use server or provide
 | `output_compression` | 0-100, jpeg/webp only |
 | `moderation` | `auto`, `low` |
 | `n` | 1-10 images per call |
-| `frame_count`, `frame_duration_ms` | gif only: 2-16 frames, 20-2000 ms per frame |
+| `frame_count`, `frame_duration_ms` | gif only: 2-16 frames (default 9), 20-2000 ms per frame |
 
 Uploads are limited to 12 MiB before and after normalization and 16 megapixels. The server re-encodes each upload, corrects orientation and strips metadata. Retain the source separately.
 
@@ -403,7 +407,7 @@ The service normalizes uploaded images and removes metadata. It is not a guarant
 
 A request for three images reserves three units before dispatch. With two units left, the server refuses the entire request. Failed and interrupted attempts remain counted. Uploads consume zero units. Crossing 80% triggers a warning in the response and server logs.
 
-The estimate for supported GPT Image 2.5 and 2.6 models uses USD 5 per million text input tokens, 8 per million image input tokens and 30 per million output tokens before discounts. Calls with missing usage details appear as unpriced. SVG authoring is billed separately, so SVG totals remain unpriced even when rendering token usage is known. Grok uses provider-reported USD ticks when present (10^10 ticks per USD); FLUX uses reported settled credits (USD 0.01 per credit). Gemini usage is recorded but not converted to USD; such calls remain unpriced, never free. `get_usage` includes a per-provider breakdown. If a provider returns known settled cost but image decoding/retrieval fails, retain that cost on the failed attempt. The shared attempt allowance is not a monetary ceiling. Check each provider's actual billing dashboard.
+The estimate for supported GPT Image 2.5 and 2.6 models uses USD 5 per million text input tokens, 8 per million image input tokens and 30 per million output tokens before discounts. Calls with missing usage details appear as unpriced. SVG authoring is billed separately, so SVG totals remain unpriced even when rendering token usage is known. If an OpenAI output breakdown indicates non-image output or inconsistent counters, the image-token estimate remains unpriced. Grok uses provider-reported USD ticks when present (10^10 ticks per USD); FLUX uses reported settled credits (USD 0.01 per credit). Gemini usage is recorded but not converted to USD; such calls remain unpriced, never free. `get_usage` includes a per-provider breakdown. If a provider returns known settled cost but image decoding/retrieval fails, retain that cost on the failed attempt. The shared attempt allowance is not a monetary ceiling. Check each provider's actual billing dashboard.
 
 ## Railway
 
@@ -426,7 +430,7 @@ Back up the full volume before migrations or rollback. For an existing installat
 
 The test suite uses synthetic images and fake provider responses, so it does not spend API credits. It checks request validation, per-project access, OAuth revocation, storage accounting, file lifecycle and the image API boundary. See [CI](.github/workflows/ci.yml) and [security reporting](SECURITY.md). Real provider capabilities depend on your account, model access and the current provider APIs.
 
-MCP requests validate Host against the public origin and Origin against the same origin or explicitly trusted browser origins. A reverse proxy must preserve the configured public Host; do not accept arbitrary forwarded hosts. Direct disconnected clients do not release an in-flight paid request slot early; already submitted work finishes into history when the process remains alive. Queue slow provider calls (particularly FLUX) rather than relying on a long direct HTTP request; Railway and other proxies may close idle connections. There is no automatic paid replay. Direct execution admits two requests and queue preflight admits one bounded reference-loading task; no more than 48 MiB reference bytes per request, and provider limits may be lower.
+MCP requests validate Host against the public origin and Origin against the same origin or explicitly trusted browser origins. A reverse proxy must preserve the configured public Host; do not accept arbitrary forwarded hosts. Direct disconnected clients do not release an in-flight paid request slot early; already submitted work finishes into history when the process remains alive. Queue slow provider calls (particularly FLUX) rather than relying on a long direct HTTP request; Railway and other proxies may close idle connections. There is no automatic paid replay. Direct execution admits two requests, queue preflight admits one bounded reference-loading task, and uploads admit one normalization at a time (up to four pending uploads); no more than 48 MiB reference bytes per request, and provider limits may be lower.
 
 Before sharing or deploying, configure a strong random owner credential, project-specific keys where needed, a private persistent volume, TLS, and reasonable usage and storage limits. The default installation is for one trusted owner and its authorized projects. The provider response and partial stream also have a bounded response size. On a restart, the service reconciles interrupted file writes using pending-file records and preserves unrelated legacy files.
 
@@ -436,7 +440,7 @@ Before sharing or deploying, configure a strong random owner credential, project
 | --- | --- |
 | Health works but the client gets 401 | Use the full `/mcp` endpoint. Reconnect OAuth or check the bearer secret. Health is public. |
 | The client shows only two tools | Refresh tool discovery or reconnect. This release exposes 18 tools. |
-| The image URL returns 404 or does not show in chat | Retrieve it with an authorized Bearer credential or use the preview attached to the MCP response. |
+| The image URL returns 404 or does not show in chat | Retrieve it with an authorized Bearer credential or use the attached preview / `get_image_preview` with the original link. |
 | Storage limit reached | Inspect project storage and remove unneeded tracked files only after confirmation, or deliberately raise the configured limit. |
 | An edit cannot find an image | Use a raster link from the same server and project. Upload external photos first. |
 | A provider rejects an option | Look up `list_providers`; OpenAI presets and OpenAI-specific options are not automatically translated. |

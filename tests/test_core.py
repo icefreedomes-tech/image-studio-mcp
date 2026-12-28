@@ -234,7 +234,7 @@ def test_decode_other_raster_formats(fmt, pil, extension, media_type):
 
 def test_decode_gif_keeps_the_animation():
     payload = {"data": [{"b64_json": b64(gif_bytes(32, 32, 4))}]}
-    gif = core.decode_images(payload, request(output_format="gif"), None)[0]
+    gif = core.decode_images(payload, request(output_format="gif", frame_count=4), None)[0]
     assert gif.extension == "gif"
     with Image.open(io.BytesIO(gif.data)) as animation:
         assert animation.n_frames == 4

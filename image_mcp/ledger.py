@@ -26,8 +26,16 @@ def estimate(model, usage):
     details = usage.get("input_tokens_details") or {}
     if model not in MODELS or not isinstance(details, dict) or not {"text_tokens", "image_tokens"} <= details.keys():
         return None
-    if any(type(v) is not int or v < 0 for v in (details.get("text_tokens"), details.get("image_tokens"), usage.get("output_tokens"))):
+    if any(type(v) is not int or not 0 <= v <= 10**18 for v in (details.get("text_tokens"), details.get("image_tokens"), usage.get("output_tokens"))):
         return None
+    if "svg_usage" in usage:
+        return None  # separate author model cost is not covered by image-token rates
+    output_details = usage.get("output_tokens_details")
+    if output_details is not None:
+        if (not isinstance(output_details, dict) or type(output_details.get("text_tokens")) is not int
+                or type(output_details.get("image_tokens")) is not int or output_details["text_tokens"] != 0
+                or output_details["image_tokens"] != usage["output_tokens"]):
+            return None  # cannot apply the image-output rate to unknown/non-image tokens
     return (5 * details["text_tokens"] + 8 * details["image_tokens"] + 30 * usage["output_tokens"]) / 1e6
 
 

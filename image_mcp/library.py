@@ -1,4 +1,5 @@
 """Authenticated library operations for a single project."""
+import asyncio
 import base64
 import io
 import json
@@ -10,6 +11,7 @@ from mcp_types import ImageContent
 from PIL import Image, ImageOps
 
 from . import core
+from .admission import Admission
 
 MAX_PREVIEW_BYTES = 2 * 1024**2
 
@@ -59,11 +61,9 @@ def library_tools(mcp, cfg, ledger, provider, save, pattern, storage_lock, clean
             raise ValueError("unknown project image")
         return path, info
 
-    @mcp.tool()
-    def upload_image(data: str, project: str = "default") -> str:
-        """Import raw base64 PNG, JPEG or WebP. Returns a link requiring project access unless public links are enabled."""
-        access(project)
-        image = uploaded(data)
+    upload_admission = Admission(1, max_pending=4)
+
+    def save_upload(image, project):
         event, _ = ledger.reserve(project, 0, dict(upload=True, width=image.width, height=image.height))
         stem = None
         with storage_lock:
@@ -79,6 +79,26 @@ def library_tools(mcp, cfg, ledger, provider, save, pattern, storage_lock, clean
                 raise
             committed(stem)
         return url
+
+    @mcp.tool()
+    async def upload_image(data: str, project: str = "default") -> str:
+        """Import raw base64 PNG, JPEG or WebP. Returns a link requiring project access unless public links are enabled."""
+        access(project)
+
+        async def normalize(abandoned):
+            if abandoned.is_set():
+                raise ValueError("upload cancelled")
+            image = await asyncio.to_thread(uploaded, data)
+            if abandoned.is_set():
+                raise ValueError("upload cancelled")
+            token = get_access_token()
+            if token is None or not await provider.load_access_token(token.token):
+                raise ValueError("access revoked")
+            if abandoned.is_set():
+                raise ValueError("upload cancelled")
+            return await asyncio.to_thread(save_upload, image, project)
+
+        return await upload_admission.run(normalize)
 
     @mcp.tool()
     def get_image_info(image: str, project: str = "default") -> str:
