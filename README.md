@@ -463,3 +463,29 @@ Before sharing or deploying, configure a strong random owner credential, project
 ## License
 
 See [LICENSE](LICENSE). Image Studio MCP is an independent project. OpenAI and the names of client products belong to their respective owners.
+
+## Verifying a distribution
+
+The owner repository's release-ready branch and version tags create a source-only
+archive in GitHub Actions only after the Windows and Linux test matrix, dependency
+audit and Docker build pass. The archive is generated from the exact committed
+Git tree, checked byte-for-byte, and attested using GitHub's short-lived OIDC
+identity. A separate job verifies its provenance before the candidate can be
+considered ready. GitHub Actions artifacts are review candidates, not automatic
+public GitHub Releases. No container image or unverified provider behavior is
+certified by the source attestation.
+
+Download the archive from a successful Actions run, then verify it before
+extracting (GitHub CLI installed; use the exact expected branch or tag and commit):
+
+~~~sh
+gh attestation verify image-studio-mcp-source.tar.gz \
+  -R icefreedomes-tech/image-studio-mcp \
+  --signer-workflow icefreedomes-tech/image-studio-mcp/.github/workflows/ci.yml \
+  --source-ref refs/heads/release-ready --source-digest EXPECTED_COMMIT \
+  --deny-self-hosted-runners
+~~~
+
+For a tagged release replace the source ref with its actual tag. Verify the SHA-256
+against the release or successful verification job output. This proves provenance
+and integrity of the archive, not that every integration or deployment is secure.
