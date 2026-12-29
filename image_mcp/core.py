@@ -609,6 +609,16 @@ def generate(api_key: str, request: ImageRequest) -> Generation:
     return Generation(images=images, request_id=request_id, usage=usage)
 
 
+def minimum_storage_bytes(request: ImageRequest) -> int:
+    """Conservative floor before dispatch. Exact encoded sizes are checked on save."""
+    if request.output_format == "svg":
+        return len(b"<svg/>")
+    # Each RGB JPEG preview has SOI/EOI, two 8x8 tables and three-component frame/scan headers.
+    preview_floor = 4 + 2 * (1 + 8 * 8) + 19 + 14
+    # Even the shortest supported raster signature (JPEG) needs two more bytes.
+    return request.n * (preview_floor + 2)
+
+
 def make_preview(image: GeneratedImage) -> bytes | None:
     """A small JPEG the model can look at; SVG has no raster preview."""
 

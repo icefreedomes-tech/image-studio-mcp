@@ -359,9 +359,9 @@ def build_mcp(config: Config, generator: Generator) -> MCPServer:
     recover_pending(config.image_dir, budget)
     storage_lock = threading.RLock()
 
-    def check_storage(additional=0):
+    def check_storage(additional):
         total = sum(p.stat().st_size for p in config.image_dir.glob("*") if p.is_file())
-        if total + additional >= config.storage_limit_bytes:
+        if total + additional > config.storage_limit_bytes:
             raise core.ImageError("image storage limit reached")
 
     def cleanup(stem, extension):
@@ -471,7 +471,7 @@ def build_mcp(config: Config, generator: Generator) -> MCPServer:
                 if overlay is not None:
                     settings[role] = overlay.filename
             with storage_lock:
-                check_storage()
+                check_storage(core.minimum_storage_bytes(request))
             event, warn = budget.reserve(project, request.n, settings)
             warning = f"Warning: {WARNING_PERCENT}% of monthly allowance reached." if warn else ""
             if warn:

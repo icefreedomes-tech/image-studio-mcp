@@ -50,16 +50,25 @@ def uploaded(data):
 
 
 def library_tools(mcp, cfg, ledger, provider, save, pattern, storage_lock, cleanup, committed):
-    def lookup(project, image):
+    def lookup(project, image, *, deleting=False):
         access(project)
         name = image.removeprefix(cfg.public_base_url + "/i/")
         if not pattern.fullmatch(name):
             raise ValueError("invalid name")
         info = ledger.info(project, name)
         path = cfg.image_dir / name
-        if not info or not path.is_file():
+        if not info or (not deleting and not path.is_file()):
             raise ValueError("unknown project image")
         return path, info
+
+    def current_links(record):
+        # Rebuild links only on authorized records, never on a caller's input.
+        images = record["result"].get("images")
+        if isinstance(images, list):
+            for index, value in enumerate(images):
+                if isinstance(value, str) and pattern.fullmatch(name := value.rsplit("/", 1)[-1]):
+                    images[index] = cfg.public_base_url + "/i/" + name
+        return record
 
     upload_admission = Admission(1, max_pending=4)
 
@@ -104,7 +113,7 @@ def library_tools(mcp, cfg, ledger, provider, save, pattern, storage_lock, clean
     def get_image_info(image: str, project: str = "default") -> str:
         """Inspect settings and usage by original link."""
         path, info = lookup(project, image)
-        return json.dumps(dict(info, bytes=path.stat().st_size))
+        return json.dumps(dict(current_links(info), bytes=path.stat().st_size))
 
     @mcp.tool()
     def get_image_preview(image: str, project: str = "default") -> list[ImageContent]:
@@ -138,13 +147,14 @@ def library_tools(mcp, cfg, ledger, provider, save, pattern, storage_lock, clean
     @mcp.tool()
     def delete_image(image: str, confirm: bool, project: str = "default") -> str:
         """Permanently remove one original and preview only upon explicit user confirmation."""
-        path, _ = lookup(project, image)
         if not confirm:
             raise ValueError("confirmation required")
         with storage_lock:
-            ledger.forget(project, path.name)
-            path.unlink(missing_ok=True)
+            # Keep ownership until both unlinks succeed, including across a restart.
+            path, _ = lookup(project, image, deleting=True)
             path.with_suffix(".jpg").unlink(missing_ok=True)
+            path.unlink(missing_ok=True)
+            ledger.forget(project, path.name)
         return "Removed. Accounting history retained."
 
     @mcp.tool()
@@ -159,7 +169,7 @@ def library_tools(mcp, cfg, ledger, provider, save, pattern, storage_lock, clean
     def get_history(project: str = "default", limit: int = 10, offset: int = 0) -> str:
         """Most recent attempts and uploads, including prompts and result links. Up to 50 at once."""
         access(project)
-        return json.dumps(ledger.history(project, limit, offset))
+        return json.dumps([current_links(row) for row in ledger.history(project, limit, offset)])
 
     @mcp.tool()
     def get_usage(project: str = "default") -> str:
