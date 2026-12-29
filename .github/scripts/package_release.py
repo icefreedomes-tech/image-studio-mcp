@@ -45,7 +45,7 @@ def package(repo, revision, archive):
         expected["image-studio-mcp/" + name] = oid
     if archive.exists():
         raise FileExistsError(archive)
-    git(repo, "archive", "--format=tar.gz", "--prefix=image-studio-mcp/",
+    git(repo, "-c", "core.autocrlf=false", "archive", "--format=tar.gz", "--prefix=image-studio-mcp/",
         f"--output={archive.resolve()}", sha)
     seen = set()
     with tarfile.open(archive, "r:gz") as bundle:

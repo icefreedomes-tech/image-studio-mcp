@@ -20,6 +20,7 @@ def committed_repo(tmp_path):
     repo = tmp_path / "repo"
     repo.mkdir()
     git(repo, "init", "-q")
+    git(repo, "config", "core.autocrlf", "true")
     git(repo, "config", "user.name", "Synthetic test")
     git(repo, "config", "user.email", "test@example.invalid")
     (repo / "README.md").write_bytes(b"committed\n")
