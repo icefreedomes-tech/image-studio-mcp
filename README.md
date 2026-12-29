@@ -39,12 +39,14 @@ Select `provider` (`openai`, `gemini`, `grok`, `flux`) or an exact `model` ID. E
 
 | Provider | API key | Model IDs | Native options supported by this adapter |
 | --- | --- | --- | --- |
-| [OpenAI](https://developers.openai.com/api/docs/guides/image-generation) | `OPENAI_API_KEY` | `gpt-image-2.6-sunburst`, `gpt-image-2.6-flare`, `gpt-image-2.5-sunburst`, `gpt-image-2.5-flare` | Exact documented size, quality, selected complexity, masks/markup, still images and account-dependent 2.6 SVG/GIF modes; 1–10 images, up to 16 references. |
+| [OpenAI](https://developers.openai.com/api/docs/guides/image-generation) | `OPENAI_API_KEY` | `gpt-image-2.6-sunburst`, `gpt-image-2.6-flare`, `gpt-image-2.5-sunburst`, `gpt-image-2.5-flare` | Exact documented size, quality, selected complexity, masks/markup, still images and account-dependent 2.6 SVG/GIF modes; 1-10 images, up to 16 references. |
 | [Gemini](https://ai.google.dev/gemini-api/docs/image-generation) | `GEMINI_API_KEY` | `gemini-nano-banana-3`, `gemini-nano-banana-2.1` | 1K/2K native aspect ratios and documented sizes within local limits, complexity, transparency on Nano Banana 3, 1 image, up to 14 still references/14 MB inline. |
-| [Grok Imagine](https://docs.x.ai/developers/model-capabilities/images/generation) | `XAI_API_KEY` | `grok-imagine-image-2.0` | `size=auto`, native `aspect_ratio`, `resolution` of `1k`, `1.5k` or `2k`, `quality=low/medium/auto`, 1–10 images, up to 5 still references. |
+| [Grok Imagine](https://docs.x.ai/developers/model-capabilities/images/generation) | `XAI_API_KEY` | `grok-imagine-image-2.0` | `size=auto`, native `aspect_ratio`, `resolution` of `1k`, `1.5k` or `2k`, `quality=low/medium/auto`, 1-10 images, up to 5 still references. |
 | [FLUX.2](https://docs.bfl.ai/flux_2/flux2_overview) | `BFL_API_KEY` | `flux-2-pro`, `flux-2-klein-9b` | `size=auto` or width×height in multiples of 16, up to 4,194,304 pixels and 3840 px longest edge; 1 image, up to 8 or 4 references respectively. |
 
 Only configure the providers you intend to use. `list_models` lists configured providers' model IDs; `list_providers` describes all supported adapters, configuration status and per-model capabilities. A specified provider and model must agree. If neither is specified, `IMAGE_MODEL` or the first configured provider (OpenAI, Gemini, Grok, FLUX in that order) selects the default. No provider key is sent to the MCP client. Unsupported parameters are rejected before reserving attempts. OpenAI presets and progress previews remain OpenAI-only; Gemini, Grok and FLUX return final still PNG/JPEG/WebP (local format conversion when required). No resizing or silent aspect-ratio coercion is performed.
+
+Use `edit_image` for direct reference edits. The paid tools reject unknown fields before dispatch. In a queue item, omit `images` for generation or supply a nonempty array for editing. Omit unused options instead of sending blank links, a null image array or a null count. One invalid item prevents the entire batch from starting. Grok's [REST reference](https://docs.grok.com/developers/rest-api-reference/inference/images.md) lists `1.5k`, but its generation guide only lists `1k` and `2k`. Verify account support before relying on `1.5k`.
 
 **Verification status:** All providers are integrated against their documented contracts and synthetic responses. Live accounts, paid generations, model availability, output quality and exact provider billing are not yet independently verified. Provider-specific moderation and usage terms apply; the selected provider receives the prompt and reference bytes. Gemini requests `store=false` for the interaction object, which does not guarantee no provider retention. FLUX fetches only its documented delivery URLs without forwarding API keys; signed URLs are not shown to clients. Use `get_history` to inspect the provider and model used.
 
@@ -88,6 +90,8 @@ Deploy your own instance first, then add a remote **Streamable HTTP** server to 
 | Server URL | `https://your-image-mcp.example/mcp` |
 | Owner sign-in | Choose OAuth and enter the connector password on the server's login page. |
 | Project client | Set `Authorization: Bearer <project-secret>` in the client's private header settings. |
+
+Owner sign-in grants access to all projects, including private history, downloads, generation, deletion and revocation tools. Use a project credential for agents that need only one library.
 
 Keep provider API keys on the server. Never paste credentials into prompts or URLs. A self-hosted instance uses its own public origin followed by `/mcp`. Image originals and previews are private by default. Fetch them with the same authorized Bearer credential or using a compatible authenticated client. The MCP response includes a raster preview. If a chat client cannot display an authenticated URL, use the returned preview content rather than exposing the library.
 
@@ -205,7 +209,7 @@ A FLUX example: `{"provider":"flux","model":"flux-2-pro","prompt":"An editorial 
 | --- | --- |
 | `list_models` | List the supported model IDs for configured providers. |
 | `list_providers` | Discover all adapter capabilities and configured status without exposing secrets. |
-| `list_profiles` | Inspect the seven presets and their exact settings. |
+| `list_profiles` | Inspect the seven presets when OpenAI is configured. Otherwise the result is empty. |
 | `generate_image` | Supply a required `prompt` of up to 32,000 characters and optional rendering settings. |
 | `upload_image` | Import a still PNG, JPEG or WebP as `data`. Returns an original link. |
 | `edit_image` | Supply `prompt`, `images` and optionally `mask` or `markup`. |
@@ -279,7 +283,7 @@ flowchart LR
 | [jobs.py](image_mcp/jobs.py) | Resolves profiles and runs batches using asyncio. |
 | [tests](tests) | pytest and HTTP test clients exercise the service with synthetic images and a fake provider. |
 
-Runtime versions and resolved runtime dependencies are pinned in [requirements.txt](requirements.txt) and [constraints.txt](constraints.txt). Test dependencies live in [requirements-dev.txt](requirements-dev.txt). The Docker base image is pinned to a digest.
+[requirements.txt](requirements.txt) and [constraints.txt](constraints.txt) pin the Linux runtime packages. Windows also installs colorama and the MCP SDK's pywin32 dependency. Its exact version can vary. Test dependencies live in [requirements-dev.txt](requirements-dev.txt). The Docker base image is pinned to a digest.
 
 ## Run locally
 
@@ -403,11 +407,17 @@ By default, the image route requires authorization for the owning project or the
 
 The service normalizes uploaded images and removes metadata. It is not a guarantee of anonymity, and prompts, result details and files remain on your persistent volume until managed or removed. For provider retention details see [OpenAI API data controls](https://developers.openai.com/api/docs/guides/your-data).
 
+New edits record the local filename of any mask or markup in settings. Older records cannot recover missing edit inputs. History and image info show saved links on the current server origin. After a domain change, use the filename or get a fresh link from history. Previous origins are not accepted as reference sources.
+
+A failed deletion can leave part of the pair on disk. The library keeps the ownership record until both files are removed. Restore write access and retry the confirmed deletion with the original filename, even after a restart. Previously untracked files require separate review of the private volume.
+
 ### Accounting
 
 A request for three images reserves three units before dispatch. With two units left, the server refuses the entire request. Failed and interrupted attempts remain counted. Uploads consume zero units. Crossing 80% triggers a warning in the response and server logs.
 
-The estimate for supported GPT Image 2.5 and 2.6 models uses USD 5 per million text input tokens, 8 per million image input tokens and 30 per million output tokens before discounts. Calls with missing usage details appear as unpriced. SVG authoring is billed separately, so SVG totals remain unpriced even when rendering token usage is known. If an OpenAI output breakdown indicates non-image output or inconsistent counters, the image-token estimate remains unpriced. Grok uses provider-reported USD ticks when present (10^10 ticks per USD); FLUX uses reported settled credits (USD 0.01 per credit). Gemini usage is recorded but not converted to USD; such calls remain unpriced, never free. `get_usage` includes a per-provider breakdown. If a provider returns known settled cost but image decoding/retrieval fails, retain that cost on the failed attempt. The shared attempt allowance is not a monetary ceiling. Check each provider's actual billing dashboard.
+An exact fit is allowed. Before dispatch the server checks a lower bound for storage. It checks the actual encoded size of each original and preview when saving. An unexpectedly large result can still exceed the remaining capacity after a paid call. Leave space for the whole batch. If a direct client disconnects, even waiting work may still run. Check history before retrying.
+
+The estimate for supported GPT Image 2.5 and 2.6 models uses USD 5 per million text input tokens, 8 per million image input tokens and 30 per million output tokens before discounts. Calls with missing usage details appear as unpriced. SVG authoring is billed separately, so SVG totals remain unpriced even when rendering token usage is known. Conflicting OpenAI input, output or total token counters and non-image output make the estimate unknown. Grok uses provider-reported USD ticks when present (10^10 ticks per USD); FLUX uses reported settled credits (USD 0.01 per credit). Gemini usage is recorded but not converted to USD; such calls remain unpriced, never free. `get_usage` includes a per-provider breakdown. If a provider returns known settled cost but image decoding/retrieval fails, retain that cost on the failed attempt. The shared attempt allowance is not a monetary ceiling. Check each provider's actual billing dashboard.
 
 ## Railway
 
@@ -424,7 +434,7 @@ The estimate for supported GPT Image 2.5 and 2.6 models uses USD 5 per million t
 | `oauth-state.json` | Client registrations and hashed OAuth tokens. |
 | `revoked-keys.json` | Disabled project key digests, independent of OAuth sessions. |
 
-Back up the full volume before migrations or rollback. For an existing installation, ensure its data volume is writable by container UID/GID 10001 and expect a one-time OAuth sign-in after upgrade. Check your hosting plan for backup and log-retention options. On first ledger startup, existing originals are imported into `default` by filename date. Historical failures from before the ledger existed cannot be recovered. Preserve the private volume when upgrading.
+Back up the full volume before migrations or rollback. For an existing installation, ensure its data volume is writable by container UID/GID 10001 and expect a one-time OAuth sign-in after upgrade. Check your hosting plan for backups and [log retention](https://docs.railway.com/observability/logs). Railway retains logs for 3 days on Free, 7 on Trial or Hobby, 30 on Pro and up to 90 on Enterprise. Arrange private archival separately for longer retention. On first ledger startup, existing originals are imported into `default` by filename date. Historical failures from before the ledger existed cannot be recovered. Preserve the private volume when upgrading.
 
 ## Security and verification
 
