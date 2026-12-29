@@ -4,6 +4,8 @@ import base64
 import json
 import secrets
 from dataclasses import replace
+
+from mcp.server.mcpserver.exceptions import ToolError
 from pydantic import StrictBool, StrictStr
 
 from . import core
@@ -22,7 +24,7 @@ PROFILES = {
 
 
 def options(profile, model, args):
-    if profile and profile not in PROFILES:
+    if profile is not None and (not isinstance(profile, str) or profile not in PROFILES):
         raise ValueError("unknown profile")
     chosen = dict(PROFILES.get(profile, {}))
     chosen.update({k: v for k, v in args.items() if v is not None})
@@ -63,6 +65,8 @@ class Queue:
         return job
 
     def prepare(self, project, item, progress, state):
+        if any(field in item and item[field] is None for field in ("images", "n")):
+            raise ValueError("omit images or n instead of passing null")
         req = self.build(project=project, **item)
         if progress:
             def preview(data):
@@ -119,7 +123,10 @@ def job_tools(mcp, queue, router):
     async def queue_images(items: list[dict], project: StrictStr = "default", progress: StrictBool = False) -> str:
         """Queue 1-20 paid generate_image or edit_image arguments without project.
         Progress supports single raster generations only. Poll get_job for preview and results; use get_image_preview with each final original link."""
-        return await queue.submit(items, project, progress)
+        try:
+            return await queue.submit(items, project, progress)
+        except (ValueError, core.ImageError) as error:
+            raise ToolError(str(error)) from error
 
     @mcp.tool()
     async def get_job(job: str) -> str:

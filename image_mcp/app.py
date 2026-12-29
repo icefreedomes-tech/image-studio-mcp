@@ -1,4 +1,4 @@
-"""Authenticated Image Studio MCP service. Shared links grant read access to individual images."""
+"""Authenticated Image Studio MCP service. Image links require access by default."""
 
 from __future__ import annotations
 
@@ -308,10 +308,34 @@ def _summary(config: Config, request: core.ImageRequest, saved: list[tuple[str, 
     return "\n".join(lines)
 
 
+class ImageServer(MCPServer):
+    """Check paid arguments before the SDK drops extra fields during binding."""
+
+    paid_tools = frozenset({"generate_image", "edit_image", "queue_images"})
+
+    async def list_tools(self):
+        tools = await super().list_tools()
+        for tool in tools:
+            if tool.name in self.paid_tools:
+                tool.input_schema["additionalProperties"] = False
+        return tools
+
+    async def call_tool(self, name, arguments, context=None):
+        if name in self.paid_tools:
+            tool = next(t for t in await self.list_tools() if t.name == name)
+            if arguments.keys() - tool.input_schema["properties"].keys():
+                raise ToolError("Unsupported image arguments. Check the tool schema before submitting.")
+            # The SDK pre-parses JSON strings on optional fields, including "null".
+            for key, value in arguments.items():
+                if key not in ("prompt", "project") and isinstance(value, str) and value.strip() == "null":
+                    raise ToolError("Omit unused image options instead of sending the text 'null'.")
+        return await super().call_tool(name, arguments, context)
+
+
 def build_mcp(config: Config, generator: Generator) -> MCPServer:
     router = routing.Router(config.provider_keys, config.model, generator)
     provider = SingleUserOAuthProvider(config.token, config.oauth_state_file, config.public_base_url)
-    mcp = MCPServer(
+    mcp = ImageServer(
         "Image Studio MCP",
         instructions=(
             "Generates and edits pictures via configured providers. Choose a provider/model with list_providers; never switch providers automatically. Each call costs "
@@ -389,8 +413,8 @@ def build_mcp(config: Config, generator: Generator) -> MCPServer:
         return core.ImageRequest(
             prompt=prompt, **chosen,
             references=tuple(ref(link, "image") for link in images or []),
-            mask=ref(mask, "mask") if mask else None,
-            markup=ref(markup, "markup") if markup else None,
+            mask=ref(mask, "mask") if mask is not None else None,
+            markup=ref(markup, "markup") if markup is not None else None,
         )
 
     async def direct(args):
@@ -442,6 +466,10 @@ def build_mcp(config: Config, generator: Generator) -> MCPServer:
             settings = {f.name: getattr(request, f.name) for f in fields(request)
                         if f.name not in ("references", "mask", "markup", "progress")}
             settings["images"] = [ref.filename for ref in request.references]
+            for role in ("mask", "markup"):
+                overlay = getattr(request, role)
+                if overlay is not None:
+                    settings[role] = overlay.filename
             with storage_lock:
                 check_storage()
             event, warn = budget.reserve(project, request.n, settings)
@@ -506,8 +534,8 @@ def build_mcp(config: Config, generator: Generator) -> MCPServer:
         provider: openai, gemini, grok or flux; omit to route by model or server default.
         aspect_ratio and resolution: provider-native options; inspect list_providers.
         The following size/quality/format details apply to OpenAI only; other providers reject unsupported fields.
-        model: gpt-image-2.6-sunburst (the server default unless IMAGE_MODEL says
-            otherwise), gpt-image-2.6-flare, gpt-image-2.5-sunburst or
+        model: gpt-image-2.6-sunburst (the OpenAI default when configured),
+            gpt-image-2.6-flare, gpt-image-2.5-sunburst or
             gpt-image-2.5-flare. Sunburst is the top quality line; Flare is faster
             and cheaper.
         size: "auto" (the model picks) or WIDTHxHEIGHT. Both sides divisible by 16,
