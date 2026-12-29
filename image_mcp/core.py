@@ -570,6 +570,24 @@ def decode_images(
     return tuple(images)
 
 
+def _image_usage(payload: dict) -> dict:
+    from .provider_common import safe_usage
+
+    raw = payload.get("usage")
+    usage = {}
+    if isinstance(raw, dict):
+        # Keep pricing fields within the metadata bound even after a decode error.
+        counters = ("input_tokens_details", "output_tokens", "input_tokens", "total_tokens", "output_tokens_details")
+        supplied = {key: raw[key] for key in counters if key in raw}
+        # A supplied but unusable counter is different from an omitted one.
+        usage = dict.fromkeys(supplied)
+        usage.update(safe_usage(supplied))
+    if isinstance(payload.get("svg_usage"), dict):
+        usage["svg_usage"] = safe_usage(payload["svg_usage"])
+    usage.update(safe_usage(raw))
+    return safe_usage(usage)
+
+
 def generate(api_key: str, request: ImageRequest) -> Generation:
     expected = validate(request)
     if request.is_edit:
@@ -583,10 +601,7 @@ def generate(api_key: str, request: ImageRequest) -> Generation:
         payload, request_id = post(api_key, endpoint, json.dumps(stream_body).encode(), content_type, request.progress)
     else:
         payload, request_id = post(api_key, endpoint, body, content_type)
-    from .provider_common import safe_usage
-    usage = safe_usage(payload.get("usage"))
-    if isinstance(payload.get("svg_usage"), dict):
-        usage["svg_usage"] = safe_usage(payload["svg_usage"])
+    usage = _image_usage(payload)
     try:
         images = decode_images(payload, request, expected)
     except ImageError as error:

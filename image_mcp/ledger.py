@@ -30,8 +30,12 @@ def estimate(model, usage):
         return None
     if "svg_usage" in usage:
         return None  # separate author model cost is not covered by image-token rates
-    output_details = usage.get("output_tokens_details")
-    if output_details is not None:
+    inputs = details["text_tokens"] + details["image_tokens"]
+    for key, expected in (("input_tokens", inputs), ("total_tokens", inputs + usage["output_tokens"])):
+        if key in usage and (type(usage[key]) is not int or usage[key] != expected):
+            return None
+    if "output_tokens_details" in usage:
+        output_details = usage["output_tokens_details"]
         if (not isinstance(output_details, dict) or type(output_details.get("text_tokens")) is not int
                 or type(output_details.get("image_tokens")) is not int or output_details["text_tokens"] != 0
                 or output_details["image_tokens"] != usage["output_tokens"]):
