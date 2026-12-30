@@ -287,7 +287,13 @@ flowchart LR
 
 ## Run locally
 
-Use Python 3.12 and Windows PowerShell. Start in the repository root. You can run the tests without credentials or paid API calls.
+Use Python 3.12 and Windows PowerShell. Start in the source root. The full test suite requires Git, including when run from a source archive. It needs no credentials or paid API calls.
+
+If you downloaded a source archive, [verify it first](#verifying-a-distribution). Extract it outside any Git working tree and open the extracted `image-studio-mcp` directory. Only for this standalone copy, initialize a local repository so the private-file check below can use the bundled `.gitignore`. This creates no remote.
+
+```powershell
+git init --quiet
+```
 
 ```powershell
 py -3.12 -m venv .venv
@@ -334,7 +340,7 @@ Connect a local MCP client to `http://127.0.0.1:8000/mcp`. Close the server shel
 
 ### Linux and macOS
 
-Use Python 3.12 from the repository root.
+Use Python 3.12 and Git from the source root.
 
 ```bash
 python3.12 -m venv .venv
