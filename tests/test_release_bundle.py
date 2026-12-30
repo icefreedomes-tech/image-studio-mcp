@@ -63,3 +63,32 @@ def test_bundle_rejects_omitted_committed_source(tmp_path):
     git(repo, "commit", "-qm", "Synthetic omission")
     with pytest.raises(ValueError, match="omitted committed source"):
         release.package(repo, "HEAD", tmp_path / "source.tar.gz")
+    assert not (tmp_path / "source.tar.gz").exists()
+
+
+def test_changed_bytes_leave_no_candidate_and_allow_retry(tmp_path):
+    repo = committed_repo(tmp_path)
+    original = git(repo, "rev-parse", "HEAD").decode().strip()
+    (repo / ".gitattributes").write_bytes(b"README.md export-subst\n")
+    (repo / "README.md").write_bytes(b"revision $Format:%H$\n")
+    git(repo, "add", ".gitattributes", "README.md")
+    git(repo, "commit", "-qm", "Synthetic substitution")
+    archive = tmp_path / "source.tar.gz"
+    with pytest.raises(ValueError, match="differs from Git tree"):
+        release.package(repo, "HEAD", archive)
+    assert not archive.exists()
+    sha, count, _ = release.package(repo, original, archive)
+    assert sha == original and count == 2 and archive.is_file()
+
+
+def test_bundle_rejects_ignored_private_state_in_source_directories():
+    root = MODULE.parents[2]
+    patterns = (root / ".gitignore").read_text(encoding="utf-8").splitlines()
+    for pattern in patterns:
+        if not pattern or pattern.startswith(("#", "!")):
+            continue
+        name = pattern.replace("*", "sample")
+        if name.endswith("/"):
+            name += "fixture.txt"
+        for folder in (".github", "image_mcp", "tests"):
+            assert not release.public_path(f"{folder}/{name}"), name
