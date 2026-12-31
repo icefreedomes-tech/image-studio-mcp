@@ -1,0 +1,70 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.icefreedomes-tech/image-studio-mcp",
+  "title": "Image Studio MCP",
+  "description": "Generate, edit and reuse images across MCP clients with private project libraries and batch jobs.",
+  "repository": {
+    "url": "https://github.com/icefreedomes-tech/image-studio-mcp",
+    "source": "github"
+  },
+  "version": "0.1.0-rc.1",
+  "packages": [
+    {
+      "registryType": "oci",
+      "identifier": "ghcr.io/icefreedomes-tech/image-studio-mcp:0.1.0-rc.1",
+      "runtimeHint": "docker",
+      "runtimeArguments": [
+        {
+          "type": "named",
+          "name": "--publish",
+          "value": "127.0.0.1:8000:8000"
+        },
+        {
+          "type": "named",
+          "name": "--volume",
+          "value": "image-studio-mcp-data:/data"
+        }
+      ],
+      "transport": {
+        "type": "streamable-http",
+        "url": "http://127.0.0.1:8000/mcp"
+      },
+      "environmentVariables": [
+        {
+          "name": "DATA_DIR",
+          "value": "/data"
+        },
+        {
+          "name": "IMAGE_MCP_TOKEN",
+          "description": "Private owner password, at least 32 characters. Also allows owner bearer access.",
+          "isRequired": true,
+          "isSecret": true
+        },
+        {
+          "name": "OPENAI_API_KEY",
+          "description": "OpenAI API key. Configure at least one provider. Image requests can incur charges.",
+          "isRequired": false,
+          "isSecret": true
+        },
+        {
+          "name": "GEMINI_API_KEY",
+          "description": "Google Gemini API key. Configure at least one provider. Image requests can incur charges.",
+          "isRequired": false,
+          "isSecret": true
+        },
+        {
+          "name": "XAI_API_KEY",
+          "description": "xAI Grok API key. Configure at least one provider. Image requests can incur charges.",
+          "isRequired": false,
+          "isSecret": true
+        },
+        {
+          "name": "BFL_API_KEY",
+          "description": "Black Forest Labs FLUX API key. Configure at least one provider. Image requests can incur charges.",
+          "isRequired": false,
+          "isSecret": true
+        }
+      ]
+    }
+  ]
+}

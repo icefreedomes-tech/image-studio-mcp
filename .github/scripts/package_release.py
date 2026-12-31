@@ -9,7 +9,7 @@ from pathlib import Path, PurePosixPath
 ROOT_FILES = {
     ".dockerignore", ".env.example", ".gitattributes", ".gitignore",
     "Dockerfile", "LICENSE", "README.md", "SECURITY.md", "constraints.txt",
-    "railway.json", "requirements-dev.txt", "requirements.txt",
+    "railway.json", "requirements-dev.txt", "requirements.txt", "server.json", "MCPRUSH.md",
 }
 ROOT_DIRS = {".github", "image_mcp", "tests"}
 FORBIDDEN = {

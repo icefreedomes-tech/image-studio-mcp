@@ -1,5 +1,9 @@
 FROM python:3.12-slim@sha256:df5f432ededef71dda688441d1e57f631b2427541ac6cce5cf65da41745d3f76
 
+LABEL io.modelcontextprotocol.server.name="io.github.icefreedomes-tech/image-studio-mcp" \
+      org.opencontainers.image.source="https://github.com/icefreedomes-tech/image-studio-mcp" \
+      org.opencontainers.image.licenses="MIT"
+
 WORKDIR /app
 ENV PYTHONUNBUFFERED=1 PIP_NO_CACHE_DIR=1
 
