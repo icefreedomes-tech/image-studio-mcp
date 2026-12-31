@@ -13,10 +13,10 @@ def test_owner_consent_discloses_access_before_sign_in(tmp_path):
         assert page.status_code == 200
         text = page.text.lower()
         for disclosure in (
-            "owner access", "all projects", "90 days", "history", "prompts", "originals",
+            "owner access to all projects", "90 days", "history", "prompts", "originals",
             "previews", "usage", "budget", "storage", "upload", "generate images",
             "edit", "provider", "charges", "queue", "cancel", "delete", "revoke",
-            "sessions", "project keys", "allow owner access",
+            "sessions", "project keys", "client can confirm these actions itself", "allow owner access",
         ):
             assert disclosure in text
         token = sign_in(client)["access_token"]
