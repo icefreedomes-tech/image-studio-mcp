@@ -401,11 +401,7 @@ The [signed build record](https://github.com/icefreedomes-tech/image-studio-mcp/
 gh attestation verify image-build-record.json -R icefreedomes-tech/image-studio-mcp --signer-workflow icefreedomes-tech/image-studio-mcp/.github/workflows/publish-oci-1.1.0.yml --source-ref refs/heads/release-ready --source-digest 75b383f3c389e5750d04be916ee4222ba56b1523 --deny-self-hosted-runners
 ~~~
 
-After configuring your private `.env` from the reviewed source, run the signed image from that directory (PowerShell or Bash):
-
-~~~sh
-docker run --rm --env-file .env -e DATA_DIR=/data --publish 127.0.0.1:8000:8000 --volume image-studio-mcp-data:/data ghcr.io/icefreedomes-tech/image-studio-mcp@sha256:9c605fb5b83922c3c188b9ae4ce6477207a854ed0d27aa3c0baf9a10416d41ca
-~~~
+After configuring your private `.env` from the reviewed source, skip the local build and use the Docker launch command in the next section, replacing only the final `image-studio-mcp:local` image reference with `ghcr.io/icefreedomes-tech/image-studio-mcp@sha256:9c605fb5b83922c3c188b9ae4ce6477207a854ed0d27aa3c0baf9a10416d41ca`.
 
 Stop if verification fails. Follow the same loopback, credential and volume guidance as for a source build below. The published image was independently pulled anonymously, checked against the source digest and tested with the MCP SDK offline; the signature proves origin and integrity, not live provider account access.
 
