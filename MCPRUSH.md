@@ -25,8 +25,8 @@ One owner manages separate project libraries. The owner can read, spend, delete 
 
 ### Installation text for the listing
 
-1. Use the full 40-character commit from the approved version record for 0.1.0-rc.1 and follow the [source installation](README.md#quick-start). Check out that exact commit in a new directory. Never install an unverified branch tip.
-2. In that directory copy `.env.example` to a new private `.env`. Set a random `IMAGE_MCP_TOKEN` of at least 32 characters and one or more provider credentials. Keep all values local. Do not send them to the directory or to an agent.
+1. Use the full 40-character commit from the approved version record for 0.1.0-rc.1. Complete just the [verified checkout](README.md#install-the-reviewed-revision) in a new directory. Return here before configuring or running the server.
+2. In that directory copy `.env.example` to a new private `.env`. Set a random `IMAGE_MCP_TOKEN` of at least 32 characters and one or more provider credentials. For project-only clients, [configure PROJECT_KEY_HASHES](README.md#project-access) before starting Docker. Keep all values local. Do not send them to the directory or to an agent.
 3. Build the image and start it from the verified source root. These commands work in PowerShell and POSIX shells. Stop if the build fails. Use a new volume for a new instance.
 
 ```powershell

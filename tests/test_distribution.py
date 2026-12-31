@@ -39,3 +39,16 @@ def test_catalogs_share_one_persistent_local_install():
     for value in (manifest["version"], manifest["repository"]["url"], package["transport"]["url"],
                   "Runs on the user’s machine", "default branch", *args.values()):
         assert value in rush
+
+
+def test_catalog_install_uses_verified_checkout_and_same_volume_as_readme():
+    readme = (ROOT / "README.md").read_text(encoding="utf-8")
+    rush = (ROOT / "MCPRUSH.md").read_text(encoding="utf-8")
+    assert "README.md#install-the-reviewed-revision" in rush
+    assert "git clone --no-checkout" in readme and "git switch --detach" in readme
+    assert "git rev-parse HEAD" in readme
+    for doc in (readme, rush):
+        assert doc.index("PROJECT_KEY_HASHES") < doc.index("docker run")
+        assert "image-studio-mcp-data:/data" in doc
+        assert doc.count("docker run ") == 1
+    assert next(line for line in rush.splitlines() if line.startswith("docker run ")) in readme
