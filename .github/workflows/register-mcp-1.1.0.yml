@@ -1,0 +1,62 @@
+name: Register Image Studio MCP 1.1.0
+on:
+  push:
+    branches: [release-ready]
+    paths: ['.github/workflows/register-mcp-1.1.0.yml']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: image-studio-mcp-register-1.1.0
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    if: github.repository == 'icefreedomes-tech/image-studio-mcp' && github.ref == 'refs/heads/release-ready'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write
+      attestations: read
+    env:
+      MCP_PUBLISHER_VERSION: v1.8.1
+      SOURCE_SHA: 28ed8d2737506090c5072caf69da92afc79719c2
+      IMAGE_DIGEST: sha256:9c605fb5b83922c3c188b9ae4ce6477207a854ed0d27aa3c0baf9a10416d41ca
+      IMAGE: ghcr.io/icefreedomes-tech/image-studio-mcp
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Confirm exact released metadata and signed public image
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse 'v1.1.0^{commit}')" = "$SOURCE_SHA"
+          git show "$SOURCE_SHA:server.json" > "$RUNNER_TEMP/server.json"
+          cmp server.json "$RUNNER_TEMP/server.json"
+          test "$(jq -r '.name' server.json)" = "io.github.icefreedomes-tech/image-studio-mcp"
+          test "$(jq -r '.version' server.json)" = "1.1.0"
+          test "$(jq -r '.packages[0].identifier' server.json)" = "$IMAGE:1.1.0"
+          gh attestation verify "oci://$IMAGE@$IMAGE_DIGEST" -R "$GITHUB_REPOSITORY" --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/publish-oci-1.1.0.yml" --source-ref refs/heads/release-ready --source-digest 75b383f3c389e5750d04be916ee4222ba56b1523 --deny-self-hosted-runners
+          test "$(docker manifest inspect --verbose "$IMAGE:1.1.0" | jq -r '.Descriptor.digest')" = "$IMAGE_DIGEST"
+          curl --fail --silent --show-error 'https://registry.modelcontextprotocol.io/v0.1/servers?search=io.github.icefreedomes-tech%2Fimage-studio-mcp' | jq -e 'all(.servers[]; .server.name != "io.github.icefreedomes-tech/image-studio-mcp" or .server.version != "1.1.0")'
+      - name: Install cosign
+        uses: sigstore/cosign-installer@6f9f17788090df1f26f669e9d70d6ae9567deba6
+      - name: Download and verify official publisher
+        shell: bash
+        run: |
+          set -euo pipefail
+          archive=mcp-publisher_linux_amd64.tar.gz
+          base_url="https://github.com/modelcontextprotocol/registry/releases/download/$MCP_PUBLISHER_VERSION"
+          curl --fail --location --silent --show-error --output "$archive" "$base_url/$archive"
+          curl --fail --location --silent --show-error --output "$archive.sigstore.json" "$base_url/$archive.sigstore.json"
+          cosign verify-blob --bundle "$archive.sigstore.json" --certificate-identity "https://github.com/modelcontextprotocol/registry/.github/workflows/release.yml@refs/tags/$MCP_PUBLISHER_VERSION" --certificate-oidc-issuer "https://token.actions.githubusercontent.com" "$archive"
+          tar xzf "$archive" mcp-publisher
+      - name: Authenticate to official MCP Registry
+        run: ./mcp-publisher login github-oidc
+      - name: Publish confirmed release metadata
+        run: ./mcp-publisher publish
