@@ -63,7 +63,7 @@ jobs:
           if docker manifest inspect "$IMAGE:$VERSION" > "$RUNNER_TEMP/existing-image.json" 2> "$RUNNER_TEMP/existing-image.err"; then
             echo "Version already exists; refusing to overwrite." >&2; exit 1
           fi
-          docker push "$IMAGE:$VERSION" | tee "$RUNNER_TEMP/image-push.log"
+          docker push --platform linux/amd64 "$IMAGE:$VERSION" | tee "$RUNNER_TEMP/image-push.log"
           digest="$(sed -nE 's/.*digest: (sha256:[0-9a-f]{64}).*/\1/p' "$RUNNER_TEMP/image-push.log" | tail -n 1)"
           [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
           echo "digest=$digest" >> "$GITHUB_OUTPUT"
