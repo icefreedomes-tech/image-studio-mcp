@@ -172,7 +172,7 @@ class SingleUserOAuthProvider:
         request_id = request.query_params.get("request", "")
         pending = self._pending.get(request_id)
         if pending is None or pending.expires_at < time.time():
-            return _page("This sign-in link has expired. Start again from Claude.", status=400)
+            return _page("This sign-in link has expired. Start again from your client.", status=400)
         return _login_form(request_id, pending.client_name, error=None)
 
     async def login_submit(self, request: Request) -> Response:
@@ -181,14 +181,21 @@ class SingleUserOAuthProvider:
         presented = str(form.get("password", ""))
         pending = self._pending.get(request_id)
         if pending is None or pending.expires_at < time.time():
-            return _page("This sign-in link has expired. Start again from Claude.", status=400)
+            return _page("This sign-in link has expired. Start again from your client.", status=400)
+
+        if form.get("decision") == "deny":
+            self._pending.pop(request_id, None)
+            target = construct_redirect_uri(
+                str(pending.params.redirect_uri), error="access_denied", state=pending.params.state
+            )
+            return RedirectResponse(target, status_code=302)
 
         if not hmac.compare_digest(presented.encode("utf-8"), self.password.encode("utf-8")):
             pending.attempts += 1
             await asyncio.sleep(1)
             if pending.attempts >= MAX_LOGIN_ATTEMPTS:
                 self._pending.pop(request_id, None)
-                return _page("Too many wrong passwords. Start again from Claude.", status=403)
+                return _page("Too many wrong passwords. Start again from your client.", status=403)
             return _login_form(request_id, pending.client_name, error="Wrong password.", status=401)
 
         self._pending.pop(request_id, None)
@@ -350,10 +357,13 @@ _HEADERS = {
 _STYLE = """
 body{font-family:system-ui,sans-serif;background:#f6f5f2;color:#1f1e1c;margin:0;
 display:flex;min-height:100vh;align-items:center;justify-content:center;padding:16px}
-main{background:#fff;border:1px solid #e3e1dc;border-radius:12px;padding:28px;max-width:360px;width:100%}
+main{background:#fff;border:1px solid #e3e1dc;border-radius:12px;padding:24px;max-width:520px;width:100%;
+box-sizing:border-box;overflow-wrap:anywhere}
+ul{padding-left:20px}li,label{font-size:15px;line-height:1.45;margin-bottom:8px}label{display:block}
 h1{font-size:18px;margin:0 0 8px}p{color:#5f5d58;font-size:14px;line-height:1.45}
 input{width:100%;box-sizing:border-box;padding:10px;font-size:16px;border:1px solid #cfccc5;border-radius:8px}
 button{margin-top:12px;width:100%;padding:10px;font-size:16px;border:0;border-radius:8px;background:#1f1e1c;color:#fff}
+.secondary{background:transparent;color:inherit;border:1px solid currentColor}
 .error{color:#b42318}
 @media (prefers-color-scheme:dark){body{background:#1b1a18;color:#eceae5}
 main{background:#262522;border-color:#3a3934}p{color:#b3b0a8}
@@ -376,11 +386,24 @@ def _login_form(request_id: str, client_name: str, error: str | None, status: in
         f"<!doctype html><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'>"
         f"<title>Image connector</title><style>{_STYLE}</style>"
         f"<main><h1>Connect {html.escape(client_name)}</h1>"
-        f"<p>Enter the connector password to let {html.escape(client_name)} generate images.</p>"
+        f"<p>Only continue if you trust this client. It will have <strong>owner access "
+        f"to all projects</strong> for up to {REFRESH_TOKEN_SECONDS // 86400} days unless revoked.</p>"
+        "<ul><li>Read history, prompts and settings. Download originals and previews.</li>"
+        "<li>View providers, models, profiles, usage, the shared budget and storage space.</li>"
+        "<li>Upload files, generate images, edit them and queue work. The server sends prompts "
+        "and selected images to the chosen provider. These requests can incur charges.</li>"
+        "<li>Inspect and cancel jobs. Requests already sent can still cost money.</li>"
+        "<li>Permanently delete images and previews, revoke all OAuth sessions "
+        "and disable project keys. The client can confirm these actions itself.</li></ul>"
+        "<p>For access to just one project, use a project key instead.</p>"
         f"{error_html}"
         f"<form method=post action=/login>"
         f"<input type=hidden name=request value='{html.escape(request_id, quote=True)}'>"
-        f"<input type=password name=password autocomplete=current-password autofocus required>"
-        f"<button type=submit>Connect</button></form></main>"
+        "<label for=password>Owner password</label>"
+        "<input id=password type=password name=password autocomplete=current-password required>"
+        "<button type=submit>Allow owner access</button></form>"
+        "<form method=post action=/login>"
+        f"<input type=hidden name=request value='{html.escape(request_id, quote=True)}'>"
+        "<button class=secondary type=submit name=decision value=deny>Decline</button></form></main>"
     )
     return HTMLResponse(body, status_code=status, headers=_HEADERS)
