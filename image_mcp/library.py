@@ -11,6 +11,7 @@ from mcp_types import ImageContent
 from PIL import Image, ImageOps
 
 from . import core
+from . import effects
 from .admission import Admission
 
 MAX_PREVIEW_BYTES = 2 * 1024**2
@@ -89,9 +90,13 @@ def library_tools(mcp, cfg, ledger, provider, save, pattern, storage_lock, clean
             committed(stem)
         return url
 
-    @mcp.tool()
+    @mcp.tool(annotations=effects.UPLOAD)
     async def upload_image(data: str, project: str = "default") -> str:
-        """Import raw base64 PNG, JPEG or WebP. Returns a link requiring project access unless public links are enabled."""
+        """Normalize and save a base64 PNG, JPEG or WebP, preview and project history.
+
+        Uses local storage without contacting a provider. The link needs project access
+        unless public links are enabled.
+        """
         access(project)
 
         async def normalize(abandoned):
@@ -109,13 +114,13 @@ def library_tools(mcp, cfg, ledger, provider, save, pattern, storage_lock, clean
 
         return await upload_admission.run(normalize)
 
-    @mcp.tool()
+    @mcp.tool(annotations=effects.READ)
     def get_image_info(image: str, project: str = "default") -> str:
-        """Inspect settings and usage by original link."""
+        """Read the project record for an original, including prompts, settings, usage and links."""
         path, info = lookup(project, image)
         return json.dumps(dict(current_links(info), bytes=path.stat().st_size))
 
-    @mcp.tool()
+    @mcp.tool(annotations=effects.READ)
     def get_image_preview(image: str, project: str = "default") -> list[ImageContent]:
         """Return the bounded JPEG preview of a stored original as an MCP image attachment.
 
@@ -144,9 +149,12 @@ def library_tools(mcp, cfg, ledger, provider, save, pattern, storage_lock, clean
                 raise ValueError("stored preview is not a readable JPEG") from exc
         return [ImageContent(type="image", data=base64.b64encode(data).decode("ascii"), mime_type="image/jpeg")]
 
-    @mcp.tool()
+    @mcp.tool(annotations=effects.REMOVE)
     def delete_image(image: str, confirm: bool, project: str = "default") -> str:
-        """Permanently remove one original and preview only upon explicit user confirmation."""
+        """Ask for confirmation before permanently deleting an original and its preview.
+
+        Requires confirm=true. Accounting history remains and spent attempts are not refunded.
+        """
         if not confirm:
             raise ValueError("confirmation required")
         with storage_lock:
@@ -157,41 +165,43 @@ def library_tools(mcp, cfg, ledger, provider, save, pattern, storage_lock, clean
             ledger.forget(project, path.name)
         return "Removed. Accounting history retained."
 
-    @mcp.tool()
+    @mcp.tool(annotations=effects.READ)
     def get_storage(project: str = "default") -> str:
-        """Count tracked images and their bytes including previews."""
+        """Count tracked project images and bytes including previews. Owners also see free disk space."""
         owner = access(project)
         paths = [cfg.image_dir / name for name in ledger.files(project)]
         total = sum(p.stat().st_size for path in paths for p in (path, path.with_suffix(".jpg")) if p.exists())
         return json.dumps(dict(originals=len(paths), bytes=total, free=disk_usage(cfg.data_dir).free if owner else None))
 
-    @mcp.tool()
+    @mcp.tool(annotations=effects.READ)
     def get_history(project: str = "default", limit: int = 10, offset: int = 0) -> str:
         """Most recent attempts and uploads, including prompts and result links. Up to 50 at once."""
         access(project)
         return json.dumps([current_links(row) for row in ledger.history(project, limit, offset)])
 
-    @mcp.tool()
+    @mcp.tool(annotations=effects.READ)
     def get_usage(project: str = "default") -> str:
         """UTC month usage. Standard USD estimate excludes unpriced calls and cache discounts."""
         access(project)
         return json.dumps(ledger.usage(project))
 
-    @mcp.tool()
+    @mcp.tool(annotations=effects.READ)
     def get_budget() -> str:
         """Global UTC month safety limit and remaining image attempts."""
         return json.dumps(ledger.budget())
 
-    @mcp.tool()
+    @mcp.tool(annotations=effects.SIGN_OUT)
     def revoke_sessions(confirm: bool) -> str:
-        """Owner only. Revoke all OAuth sessions with explicit confirmation."""
+        """Owner only. Confirm before ending all OAuth sessions and pending logins, including
+        your own OAuth access. Static owner and project credentials remain valid.
+        """
         admin(confirm)
         provider.sign_out()
         return "OAuth sessions revoked"
 
-    @mcp.tool()
+    @mcp.tool(annotations=effects.REMOVE)
     def revoke_project_keys(project: str, confirm: bool) -> str:
-        """Owner only. Disable a project bearer key until rotated."""
+        """Owner only. Confirm before disabling the project's bearer key for all its clients until rotated."""
         admin(confirm)
         provider.disable_project(project)
         return "Project key disabled"

@@ -10,6 +10,7 @@ from pydantic import StrictBool, StrictStr
 
 from . import core
 from .library import access
+from . import effects
 from .admission import Admission
 
 PROFILES = {
@@ -104,38 +105,43 @@ class Queue:
 
 
 def job_tools(mcp, queue, router):
-    @mcp.tool()
+    @mcp.tool(annotations=effects.READ)
     def list_profiles() -> str:
         """OpenAI-only presets; explicit arguments override presets. Empty if OpenAI is not configured."""
         return json.dumps(PROFILES if router.configured("openai") else {})
 
-    @mcp.tool()
+    @mcp.tool(annotations=effects.READ)
     def list_models() -> str:
         """Models for configured providers only; account permissions may vary."""
         return json.dumps(router.models())
 
-    @mcp.tool()
+    @mcp.tool(annotations=effects.READ)
     def list_providers() -> str:
         """List provider capabilities, exact model IDs and configured status without exposing secrets."""
         return json.dumps(router.describe())
 
-    @mcp.tool()
+    @mcp.tool(annotations=effects.PAID)
     async def queue_images(items: list[dict], project: StrictStr = "default", progress: StrictBool = False) -> str:
-        """Queue 1-20 paid generate_image or edit_image arguments without project.
-        Progress supports single raster generations only. Poll get_job for preview and results; use get_image_preview with each final original link."""
+        """Queue 1-20 paid generate_image or edit_image requests in memory. Set project once.
+
+        Each dispatched item sends its prompt and selected images to its chosen provider,
+        consumes attempts and records history. Saved outputs persist across restarts, jobs do not.
+        Progress supports single OpenAI raster generations only. Poll get_job for results
+        and use get_image_preview with each final raster original link.
+        """
         try:
             return await queue.submit(items, project, progress)
         except (ValueError, core.ImageError) as error:
             raise ToolError(str(error)) from error
 
-    @mcp.tool()
+    @mcp.tool(annotations=effects.READ)
     async def get_job(job: str) -> str:
         """Inspect status, latest partial_jpeg (base64) and result links."""
         return json.dumps(queue.lookup(job))
 
-    @mcp.tool()
+    @mcp.tool(annotations=effects.REMOVE)
     async def cancel_job(job: str) -> str:
-        """Stop after the current request. Already sent calls still count."""
+        """Cancel remaining items in this project job. A running item can finish and still count."""
         state = queue.lookup(job)
         if state["status"] in ("running", "queued"):
             state["status"] = "cancelled"

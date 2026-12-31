@@ -29,6 +29,7 @@ from starlette.responses import FileResponse, PlainTextResponse, Response
 
 from . import core, router as routing, provider_common
 from .ledger import Ledger, DEFAULT_LIMIT, WARNING_PERCENT, estimate
+from . import effects
 from .admission import Admission
 from .jobs import Queue, job_tools, options
 from .library import access, library_tools
@@ -338,8 +339,8 @@ def build_mcp(config: Config, generator: Generator) -> MCPServer:
     mcp = ImageServer(
         "Image Studio MCP",
         instructions=(
-            "Generates and edits pictures via configured providers. Choose a provider/model with list_providers; never switch providers automatically. Each call costs "
-            "money, so generate once per request and ask before making variations or "
+            "Choose a provider and model with list_providers. Never switch providers automatically. "
+            "Generation, editing and queued items can cost money. Generate once per request and ask before making variations or "
             "raising quality, size or n. Show the user every attached preview and the original link. "
             + ("Use Markdown images for shared previews." if config.public_links else
                "Original links require bearer authorization; do not embed credentials or unsecured Markdown images.")
@@ -506,7 +507,7 @@ def build_mcp(config: Config, generator: Generator) -> MCPServer:
 
     job_tools(mcp, Queue(build, run, router.validate), router)
 
-    @mcp.tool()
+    @mcp.tool(annotations=effects.PAID)
     async def generate_image(
         prompt: StrictStr,
         model: Optional[StrictStr] = None,
@@ -526,7 +527,10 @@ def build_mcp(config: Config, generator: Generator) -> MCPServer:
         project: StrictStr = "default",
         profile: Optional[StrictStr] = None,
     ) -> Content:
-        """Generate images from a text prompt and return links plus previews.
+        """Generate images from a prompt. Return original links and available raster previews.
+
+        This paid call sends the prompt to one provider. It reserves attempts before dispatch,
+        records project history even on provider failure and saves successful images.
 
         prompt: a full description of the picture - subject, setting, composition,
             light, style. Text that must appear in the image goes in quotes.
@@ -536,8 +540,7 @@ def build_mcp(config: Config, generator: Generator) -> MCPServer:
         The following size/quality/format details apply to OpenAI only; other providers reject unsupported fields.
         model: gpt-image-2.6-sunburst (the OpenAI default when configured),
             gpt-image-2.6-flare, gpt-image-2.5-sunburst or
-            gpt-image-2.5-flare. Sunburst is the top quality line; Flare is faster
-            and cheaper.
+            gpt-image-2.5-flare.
         size: "auto" (the model picks) or WIDTHxHEIGHT. Both sides divisible by 16,
             longest side at most 3840, aspect ratio between 1:3 and 3:1, total
             pixels between 655,360 and 8,294,400; above 2560x1440 is experimental.
@@ -561,7 +564,7 @@ def build_mcp(config: Config, generator: Generator) -> MCPServer:
 
         return await direct(locals())
 
-    @mcp.tool()
+    @mcp.tool(annotations=effects.PAID)
     async def edit_image(
         prompt: StrictStr,
         images: list[StrictStr],
@@ -584,13 +587,16 @@ def build_mcp(config: Config, generator: Generator) -> MCPServer:
         project: StrictStr = "default",
         profile: Optional[StrictStr] = None,
     ) -> Content:
-        """Edit images, or combine several into a new one, and return links plus previews.
+        """Edit or combine images. Save new originals without replacing the input files.
+
+        This paid call sends the prompt and selected images (including any mask or markup)
+        to one provider. It reserves attempts before dispatch and records project history
+        even on provider failure. Returns links and available raster previews.
 
         prompt: what to change or make, e.g. "put the lamp from image 2 on the
             table in image 1".
-        images: links to images this server generated earlier (the "Image ready"
-            or "Preview" links, or just their file names). The first one is the
-            image being edited; the rest are references. SVG cannot be an input.
+        images: original links or filenames for still PNG, JPEG or WebP files uploaded
+            or generated in this project. The first is the target, the rest are references.
         mask: optional link to an image of this server with an alpha channel, the
             same size and format as the first image; its transparent areas mark
             what to change. Generate one with background="transparent".
