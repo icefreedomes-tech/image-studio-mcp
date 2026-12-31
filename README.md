@@ -384,6 +384,31 @@ HOST=127.0.0.1 PORT=8000 PUBLIC_BASE_URL=http://127.0.0.1:8000 .venv/bin/python 
 
 In another terminal, run `curl -fsS http://127.0.0.1:8000/health`. Connect to `http://127.0.0.1:8000/mcp` from a local client. Close the server shell when finished.
 
+### Published Docker image (v1.1.0)
+
+A signed `linux/amd64` image is available in [GitHub Container Registry](https://github.com/icefreedomes-tech/image-studio-mcp/pkgs/container/image-studio-mcp). It is built from the independently verified v1.1.0 source archive (commit `28ed8d2737506090c5072caf69da92afc79719c2`), not from a moving branch. It is also registered in the [official MCP Registry](https://registry.modelcontextprotocol.io/?q=io.github.icefreedomes-tech%2Fimage-studio-mcp).
+
+Use the exact published digest below. With GitHub CLI installed, verify the signature before pulling or running the image:
+
+~~~sh
+gh attestation verify oci://ghcr.io/icefreedomes-tech/image-studio-mcp@sha256:9c605fb5b83922c3c188b9ae4ce6477207a854ed0d27aa3c0baf9a10416d41ca -R icefreedomes-tech/image-studio-mcp --signer-workflow icefreedomes-tech/image-studio-mcp/.github/workflows/publish-oci-1.1.0.yml --source-ref refs/heads/release-ready --source-digest 75b383f3c389e5750d04be916ee4222ba56b1523 --deny-self-hosted-runners
+docker pull ghcr.io/icefreedomes-tech/image-studio-mcp@sha256:9c605fb5b83922c3c188b9ae4ce6477207a854ed0d27aa3c0baf9a10416d41ca
+~~~
+
+The [signed build record](https://github.com/icefreedomes-tech/image-studio-mcp/releases/download/v1.1.0/image-build-record.json) links the exact source archive, builder and image digest. Verify it independently using:
+
+~~~sh
+gh attestation verify image-build-record.json -R icefreedomes-tech/image-studio-mcp --signer-workflow icefreedomes-tech/image-studio-mcp/.github/workflows/publish-oci-1.1.0.yml --source-ref refs/heads/release-ready --source-digest 75b383f3c389e5750d04be916ee4222ba56b1523 --deny-self-hosted-runners
+~~~
+
+After configuring your private `.env` from the reviewed source, run the signed image from that directory (PowerShell or Bash):
+
+~~~sh
+docker run --rm --env-file .env -e DATA_DIR=/data --publish 127.0.0.1:8000:8000 --volume image-studio-mcp-data:/data ghcr.io/icefreedomes-tech/image-studio-mcp@sha256:9c605fb5b83922c3c188b9ae4ce6477207a854ed0d27aa3c0baf9a10416d41ca
+~~~
+
+Stop if verification fails. Follow the same loopback, credential and volume guidance as for a source build below. The published image was independently pulled anonymously, checked against the source digest and tested with the MCP SDK offline; the signature proves origin and integrity, not live provider account access.
+
 ### Docker
 
 Use the verified source root and a new private `.env` based on the template. The following commands work in PowerShell and Bash. Stop if the build fails. For a new installation, use a fresh volume. Docker creates the named volume on first run. Reuse it for the same installation only.
