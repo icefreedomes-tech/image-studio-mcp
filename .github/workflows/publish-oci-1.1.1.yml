@@ -1,0 +1,95 @@
+name: Publish Image Studio MCP 1.1.1 container
+on:
+  push:
+    branches: [release-ready]
+    paths: ['.github/workflows/publish-oci-1.1.1.yml']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: image-studio-mcp-oci-1.1.1
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    if: github.repository == 'icefreedomes-tech/image-studio-mcp' && github.ref == 'refs/heads/release-ready'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    env:
+      SOURCE_SHA: 928fe82e7937ac179beafd1d379b0001db813e08
+      SOURCE_HASH: 36e3e44b778697df63777755ad93533e2af369e23fc11c352428a9b3f6db857a
+      IMAGE: ghcr.io/icefreedomes-tech/image-studio-mcp
+      VERSION: 1.1.1
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify published release source
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse "v$VERSION^{commit}")" = "$SOURCE_SHA"
+          mkdir "$RUNNER_TEMP/verified-source"
+          gh release download "v$VERSION" --repo "$GITHUB_REPOSITORY" --pattern image-studio-mcp-source.tar.gz --dir "$RUNNER_TEMP/verified-source"
+          cd "$RUNNER_TEMP/verified-source"
+          printf '%s  %s\n' "$SOURCE_HASH" image-studio-mcp-source.tar.gz | sha256sum -c -
+          gh attestation verify image-studio-mcp-source.tar.gz -R "$GITHUB_REPOSITORY" --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/ci.yml" --source-ref "refs/tags/v$VERSION" --source-digest "$SOURCE_SHA" --deny-self-hosted-runners
+          git -C "$GITHUB_WORKSPACE" -c core.autocrlf=false archive --format=tar.gz --prefix=image-studio-mcp/ "$SOURCE_SHA" > exact-source.tar.gz
+          cmp exact-source.tar.gz image-studio-mcp-source.tar.gz
+          tar -xzf image-studio-mcp-source.tar.gz
+          test "$(jq -r '.version' image-studio-mcp/server.json)" = "$VERSION"
+      - name: Build exact release and smoke test
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker build --platform linux/amd64 --label "org.opencontainers.image.revision=$SOURCE_SHA" --label "org.opencontainers.image.version=$VERSION" --tag "$IMAGE:$VERSION" "$RUNNER_TEMP/verified-source/image-studio-mcp"
+          test "$(docker image inspect "$IMAGE:$VERSION" --format '{{ index .Config.Labels "org.opencontainers.image.revision" }}')" = "$SOURCE_SHA"
+          test "$(docker image inspect "$IMAGE:$VERSION" --format '{{ index .Config.Labels "io.modelcontextprotocol.server.name" }}')" = "io.github.icefreedomes-tech/image-studio-mcp"
+          docker run --rm --network none -e OPENAI_API_KEY=sk-synthetic-ci -e IMAGE_MCP_TOKEN=synthetic-ci-token-not-for-production -e DATA_DIR=/tmp/image-mcp-ci "$IMAGE:$VERSION" python -c "from image_mcp.app import Config, build_app; build_app(Config.from_env()); print('build_app ok')"
+      - name: Push image and record exact manifest
+        id: image
+        shell: bash
+        run: |
+          set -euo pipefail
+          printf '%s' "$GH_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          if docker manifest inspect "$IMAGE:$VERSION" > "$RUNNER_TEMP/existing-image.json" 2> "$RUNNER_TEMP/existing-image.err"; then
+            echo "Version already exists; refusing to overwrite." >&2; exit 1
+          fi
+          docker push --platform linux/amd64 "$IMAGE:$VERSION" | tee "$RUNNER_TEMP/image-push.log"
+          digest="$(sed -nE 's/.*digest: (sha256:[0-9a-f]{64}).*/\1/p' "$RUNNER_TEMP/image-push.log" | tail -n 1)"
+          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+          jq -n --arg image "$IMAGE" --arg digest "$digest" --arg tag "v$VERSION" --arg source "$SOURCE_SHA" --arg archive_sha256 "$SOURCE_HASH" --arg workflow_sha "$GITHUB_SHA" --arg run_id "$GITHUB_RUN_ID" '{image:$image,digest:$digest,source_tag:$tag,source_commit:$source,verified_source_archive_sha256:$archive_sha256,workflow_commit:$workflow_sha,run_id:$run_id,platform:"linux/amd64"}' > "$RUNNER_TEMP/image-build-record.json"
+          echo "Published image digest: $digest"
+      - name: Attest OCI image
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6
+        with:
+          subject-name: ghcr.io/icefreedomes-tech/image-studio-mcp
+          subject-digest: ${{ steps.image.outputs.digest }}
+          push-to-registry: true
+      - name: Attest precise source-to-image build record
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6
+        with:
+          subject-path: ${{ runner.temp }}/image-build-record.json
+      - name: Verify OCI provenance
+        shell: bash
+        env:
+          IMAGE_DIGEST: ${{ steps.image.outputs.digest }}
+        run: |
+          set -euo pipefail
+          gh attestation verify "oci://$IMAGE@$IMAGE_DIGEST" -R "$GITHUB_REPOSITORY" --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/publish-oci-1.1.1.yml" --source-ref refs/heads/release-ready --source-digest "$GITHUB_SHA" --deny-self-hosted-runners
+          gh attestation verify "$RUNNER_TEMP/image-build-record.json" -R "$GITHUB_REPOSITORY" --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/publish-oci-1.1.1.yml" --source-ref refs/heads/release-ready --source-digest "$GITHUB_SHA" --deny-self-hosted-runners
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: image-build-record-v1.1.1
+          path: ${{ runner.temp }}/image-build-record.json
+          if-no-files-found: error
+          retention-days: 7
