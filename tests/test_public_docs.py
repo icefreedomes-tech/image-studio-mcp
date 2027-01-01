@@ -39,3 +39,16 @@ def test_narrow_dependency_audit_exception_stays_applicable():
                 assert node.attr != "ImageMath", path
             if isinstance(node, ast.Name):
                 assert node.id != "ImageMath", path
+
+
+def test_readme_lists_all_runtime_modules():
+    readme = (ROOT / "README.md").read_text(encoding="utf-8")
+    modules = sorted(path.name for path in (ROOT / "image_mcp").glob("*.py") if path.name != "__init__.py")
+    missing = [name for name in modules if f"[{name}](image_mcp/{name})" not in readme]
+    assert not missing, f"README missing modules: {missing}"
+
+
+def test_public_docs_have_no_long_dashes():
+    for name in ("README.md", "MCPRUSH.md", "SECURITY.md"):
+        text = (ROOT / name).read_text(encoding="utf-8")
+        assert "\u2014" not in text and "\u2013" not in text, name

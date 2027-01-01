@@ -16,6 +16,7 @@ from test_router import as_json
     {"input_tokens": 12.0},
     {"input_tokens": False},
     {"output_tokens_details": "unknown"},
+    {"output_tokens_details": {"text_tokens": 5, "image_tokens": 20}},
 ])
 def test_conflicting_usage_keeps_image_unpriced(tmp_path, monkeypatch, changes):
     raw = fake_image("png", 48, 48, False).data

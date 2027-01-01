@@ -60,6 +60,25 @@ def _hash(token: str) -> str:
     return hashlib.sha256(token.encode("utf-8")).hexdigest()
 
 
+def parse_project_key_hashes(raw: str | dict[str, str], owner_password: str) -> dict[str, str]:
+    """Validate PROJECT_KEY_HASHES JSON once for both Config.from_env and direct provider setup."""
+    try:
+        keys = json.loads(raw) if isinstance(raw, str) else raw
+        if not isinstance(keys, dict) or any(
+            not isinstance(name, str) or not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,62}", name)
+            or not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest)
+            for name, digest in keys.items()
+        ):
+            raise ValueError
+        if len(set(keys.values())) != len(keys) or _hash(owner_password) in keys.values():
+            raise ValueError
+        return dict(keys)
+    except (ValueError, TypeError) as error:
+        raise ValueError(
+            "PROJECT_KEY_HASHES must map valid project slugs to unique SHA-256 digests, distinct from owner password"
+        ) from error
+
+
 @dataclass
 class PendingLogin:
     client_id: str
@@ -70,20 +89,15 @@ class PendingLogin:
 
 
 class SingleUserOAuthProvider:
-    def __init__(self, password: str, state_file: Path, base_url: str) -> None:
-        try:
-            keys = json.loads(os.getenv("PROJECT_KEY_HASHES", "{}"))
-            if not isinstance(keys, dict) or any(
-                not isinstance(name, str) or not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,62}", name)
-                or not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest)
-                for name, digest in keys.items()
-            ):
-                raise ValueError
-            if len(set(keys.values())) != len(keys) or _hash(password) in keys.values():
-                raise ValueError
-            self.keys = keys
-        except (ValueError, TypeError) as error:
-            raise ValueError("PROJECT_KEY_HASHES must map valid project slugs to unique SHA-256 digests, distinct from owner password") from error
+    def __init__(
+        self,
+        password: str,
+        state_file: Path,
+        base_url: str,
+        project_keys: dict[str, str] | None = None,
+    ) -> None:
+        raw_keys: str | dict[str, str] = os.getenv("PROJECT_KEY_HASHES", "{}") if project_keys is None else project_keys
+        self.keys = parse_project_key_hashes(raw_keys, password)
         self.password = password
         self.state_file = state_file
         self.revoked = state_file.with_name("revoked-keys.json")
@@ -155,76 +169,91 @@ class SingleUserOAuthProvider:
     async def authorize(self, client: OAuthClientInformationFull, params: AuthorizationParams) -> str:
         if params.resource is not None and str(params.resource) != self.base_url + "/mcp":
             raise AuthorizeError("invalid_request", "unknown MCP resource")
-        now = time.time()
-        self._pending = {key: value for key, value in self._pending.items() if value.expires_at > now}
-        if len(self._pending) >= MAX_PENDING:
-            raise AuthorizeError("temporarily_unavailable", "sign-in capacity reached")
-        request_id = secrets.token_urlsafe(32)
-        self._pending[request_id] = PendingLogin(
-            client_id=client.client_id,
-            client_name=client.client_name or client.client_id,
-            params=params,
-            expires_at=now + LOGIN_SECONDS,
-        )
+        with self._lock:
+            now = time.time()
+            self._pending = {key: value for key, value in self._pending.items() if value.expires_at > now}
+            if len(self._pending) >= MAX_PENDING:
+                raise AuthorizeError("temporarily_unavailable", "sign-in capacity reached")
+            request_id = secrets.token_urlsafe(32)
+            self._pending[request_id] = PendingLogin(
+                client_id=client.client_id,
+                client_name=client.client_name or client.client_id,
+                params=params,
+                expires_at=now + LOGIN_SECONDS,
+            )
         return f"{self.base_url}/login?request={request_id}"
 
     async def login_page(self, request: Request) -> Response:
         request_id = request.query_params.get("request", "")
-        pending = self._pending.get(request_id)
-        if pending is None or pending.expires_at < time.time():
-            return _page("This sign-in link has expired. Start again from your client.", status=400)
-        return _login_form(request_id, pending.client_name, error=None)
+        with self._lock:
+            pending = self._pending.get(request_id)
+            if pending is None or pending.expires_at < time.time():
+                if pending is not None:
+                    self._pending.pop(request_id, None)
+                return _page("This sign-in link has expired. Start again from your client.", status=400)
+            client_name = pending.client_name
+        return _login_form(request_id, client_name, error=None)
 
     async def login_submit(self, request: Request) -> Response:
         form = await request.form()
         request_id = str(form.get("request", ""))
         presented = str(form.get("password", ""))
-        pending = self._pending.get(request_id)
-        if pending is None or pending.expires_at < time.time():
-            return _page("This sign-in link has expired. Start again from your client.", status=400)
+        decision = form.get("decision")
+        locked = False
+        with self._lock:
+            pending = self._pending.get(request_id)
+            if pending is None or pending.expires_at < time.time():
+                if pending is not None:
+                    self._pending.pop(request_id, None)
+                return _page("This sign-in link has expired. Start again from your client.", status=400)
 
-        if form.get("decision") == "deny":
-            self._pending.pop(request_id, None)
-            target = construct_redirect_uri(
-                str(pending.params.redirect_uri), error="access_denied", state=pending.params.state
-            )
-            return RedirectResponse(target, status_code=302)
-
-        if not hmac.compare_digest(presented.encode("utf-8"), self.password.encode("utf-8")):
-            pending.attempts += 1
-            await asyncio.sleep(1)
-            if pending.attempts >= MAX_LOGIN_ATTEMPTS:
+            if decision == "deny":
                 self._pending.pop(request_id, None)
-                return _page("Too many wrong passwords. Start again from your client.", status=403)
-            return _login_form(request_id, pending.client_name, error="Wrong password.", status=401)
+                target = construct_redirect_uri(
+                    str(pending.params.redirect_uri), error="access_denied", state=pending.params.state
+                )
+                return RedirectResponse(target, status_code=302)
 
-        self._pending.pop(request_id, None)
-        self._codes = {k: c for k, c in self._codes.items() if c.expires_at > time.time()}
-        if len(self._codes) >= MAX_CODES:
-            return _page("Sign-in capacity reached. Try later.", status=503)
-        code = secrets.token_urlsafe(32)
-        params = pending.params
-        self._codes[code] = AuthorizationCode(
-            code=code,
-            scopes=params.scopes or [],
-            expires_at=time.time() + CODE_SECONDS,
-            client_id=pending.client_id,
-            code_challenge=params.code_challenge,
-            redirect_uri=params.redirect_uri,
-            redirect_uri_provided_explicitly=params.redirect_uri_provided_explicitly,
-            resource=params.resource,
-            subject="owner",
-        )
-        target = construct_redirect_uri(str(params.redirect_uri), code=code, state=params.state)
-        return RedirectResponse(target, status_code=302)
+            if hmac.compare_digest(presented.encode("utf-8"), self.password.encode("utf-8")):
+                self._pending.pop(request_id, None)
+                self._codes = {k: c for k, c in self._codes.items() if c.expires_at > time.time()}
+                if len(self._codes) >= MAX_CODES:
+                    return _page("Sign-in capacity reached. Try later.", status=503)
+                code = secrets.token_urlsafe(32)
+                params = pending.params
+                self._codes[code] = AuthorizationCode(
+                    code=code,
+                    scopes=params.scopes or [],
+                    expires_at=time.time() + CODE_SECONDS,
+                    client_id=pending.client_id,
+                    code_challenge=params.code_challenge,
+                    redirect_uri=params.redirect_uri,
+                    redirect_uri_provided_explicitly=params.redirect_uri_provided_explicitly,
+                    resource=params.resource,
+                    subject="owner",
+                )
+                target = construct_redirect_uri(str(params.redirect_uri), code=code, state=params.state)
+                return RedirectResponse(target, status_code=302)
+
+            pending.attempts += 1
+            locked = pending.attempts >= MAX_LOGIN_ATTEMPTS
+            if locked:
+                self._pending.pop(request_id, None)
+            client_name = pending.client_name
+
+        await asyncio.sleep(1)
+        if locked:
+            return _page("Too many wrong passwords. Start again from your client.", status=403)
+        return _login_form(request_id, client_name, error="Wrong password.", status=401)
 
     async def load_authorization_code(
         self, client: OAuthClientInformationFull, authorization_code: str
     ) -> AuthorizationCode | None:
-        code = self._codes.get(authorization_code)
-        if code is None or code.client_id != client.client_id or code.expires_at < time.time():
-            return None
-        return code
+        with self._lock:
+            code = self._codes.get(authorization_code)
+            if code is None or code.client_id != client.client_id or code.expires_at < time.time():
+                return None
+            return code
 
     async def exchange_authorization_code(
         self, client: OAuthClientInformationFull, authorization_code: AuthorizationCode
@@ -322,6 +351,8 @@ class SingleUserOAuthProvider:
 
     def disable_project(self, project):
         with self._lock:
+            if project not in self.keys:
+                raise ValueError("no configured bearer key for project")
             self.disabled.add(self.keys[project])
             self.revoked.parent.mkdir(parents=True, exist_ok=True)
             temporary = self.revoked.with_suffix(".tmp")

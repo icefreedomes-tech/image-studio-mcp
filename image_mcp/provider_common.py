@@ -142,9 +142,16 @@ def decode_raster(data: bytes, request: core.ImageRequest, expected=None, claime
             if request.background == "opaque" and alpha_min < 255:
                 raise core.ImageError("provider output is not actually opaque")
             if image.format != core.PIL_FORMATS[fmt]:
+                if request.background == "transparent" and fmt == "jpeg":
+                    raise core.ImageError("transparent background cannot be converted to JPEG")
                 buffer = io.BytesIO()
                 oriented = ImageOps.exif_transpose(image)
-                normalized = oriented.convert("RGBA" if alpha and fmt != "jpeg" else "RGB")
+                if alpha and fmt == "jpeg":
+                    rgba = oriented.convert("RGBA")
+                    normalized = Image.new("RGB", rgba.size, (255, 255, 255))
+                    normalized.paste(rgba, mask=rgba.getchannel("A"))
+                else:
+                    normalized = oriented.convert("RGBA" if alpha and fmt != "jpeg" else "RGB")
                 normalized.info.clear()
                 normalized.save(buffer, format=core.PIL_FORMATS[fmt])
                 data = buffer.getvalue()

@@ -2,6 +2,7 @@ FROM python:3.12-slim@sha256:df5f432ededef71dda688441d1e57f631b2427541ac6cce5cf6
 
 LABEL io.modelcontextprotocol.server.name="io.github.icefreedomes-tech/image-studio-mcp" \
       org.opencontainers.image.source="https://github.com/icefreedomes-tech/image-studio-mcp" \
+      org.opencontainers.image.version="1.1.1" \
       org.opencontainers.image.licenses="MIT"
 
 WORKDIR /app

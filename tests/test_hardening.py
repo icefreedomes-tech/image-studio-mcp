@@ -182,3 +182,147 @@ def test_database_finish_failure_discards_uncommitted_files(tmp_path, monkeypatc
         assert call(client, {"prompt": "test"}, bearer(PASSWORD)).json()["result"]["isError"]
         assert not list(cfg.image_dir.glob("*"))
         assert json.loads(invoke(client, "get_budget"))["used"] == 1
+
+
+@pytest.mark.parametrize("raw", [
+    "not-json",
+    "[]",
+    '{"Invalid":"' + "a" * 64 + '"}',
+    '{"demo":"not-a-digest"}',
+    json.dumps({"demo": hashlib.sha256(PASSWORD.encode()).hexdigest()}),
+    json.dumps({"a": "b" * 64, "c": "b" * 64}),
+])
+def test_config_from_env_rejects_invalid_project_key_hashes(tmp_path, raw):
+    with pytest.raises(app.ConfigError, match="PROJECT_KEY_HASHES"):
+        app.Config.from_env({
+            "IMAGE_MCP_TOKEN": PASSWORD,
+            "OPENAI_API_KEY": "sk-synthetic",
+            "DATA_DIR": str(tmp_path),
+            "PROJECT_KEY_HASHES": raw,
+        })
+
+
+def test_config_from_env_passes_project_key_hashes_without_global_env(tmp_path, monkeypatch):
+    secret = "isolated-project-secret-0123456789"
+    digest = hashlib.sha256(secret.encode()).hexdigest()
+    monkeypatch.setenv("PROJECT_KEY_HASHES", "{}")
+    cfg = app.Config.from_env({
+        "IMAGE_MCP_TOKEN": PASSWORD,
+        "OPENAI_API_KEY": "sk-synthetic",
+        "DATA_DIR": str(tmp_path),
+        "PUBLIC_BASE_URL": BASE,
+        "PROJECT_KEY_HASHES": json.dumps({"isolated": digest}),
+    })
+    with make_client(cfg, FakeGenerator()) as client:
+        assert json.loads(invoke(client, "get_storage", key=secret, project="isolated"))["originals"] == 0
+
+
+def test_invalid_non_paid_and_queue_inputs_return_clear_tool_errors(tmp_path):
+    with make_client(make_config(tmp_path), FakeGenerator()) as client:
+        bad_project = call(client, {"project": "default", "items": [{"prompt": "x", "project": "other"}]}, bearer(PASSWORD), "queue_images").json()["result"]
+        assert bad_project["isError"] and "project" in bad_project["content"][0]["text"].lower()
+
+        missing_prompt = call(client, {"project": "default", "items": [{}]}, bearer(PASSWORD), "queue_images").json()["result"]
+        assert missing_prompt["isError"] and "prompt" in missing_prompt["content"][0]["text"].lower()
+
+        bad_item_type = call(client, {"project": "default", "items": ["not-a-dict"]}, bearer(PASSWORD), "queue_images").json()["result"]
+        assert bad_item_type["isError"] and "dictionary" in bad_item_type["content"][0]["text"].lower()
+
+        unknown_key = call(client, {"project": "nonexistent", "confirm": True}, bearer(PASSWORD), "revoke_project_keys").json()["result"]
+        assert unknown_key["isError"] and "no configured" in unknown_key["content"][0]["text"].lower()
+
+        bad_upload = call(client, {"data": base64.b64encode(b"not-an-image").decode()}, bearer(PASSWORD), "upload_image").json()["result"]
+        assert bad_upload["isError"] and "readable" in bad_upload["content"][0]["text"].lower()
+
+        unknown_get = call(client, {"job": "missing"}, bearer(PASSWORD), "get_job").json()["result"]
+        assert unknown_get["isError"] and "unknown job" in unknown_get["content"][0]["text"].lower()
+
+        unknown_cancel = call(client, {"job": "missing"}, bearer(PASSWORD), "cancel_job").json()["result"]
+        assert unknown_cancel["isError"] and "unknown job" in unknown_cancel["content"][0]["text"].lower()
+
+
+def test_non_mcp_endpoints_enforce_64kib_body_limit(tmp_path):
+    from dataclasses import replace
+
+    cfg = replace(make_config(tmp_path), max_body_bytes=20 * 1024**2)
+    with make_client(cfg, FakeGenerator()) as client:
+        for path in ("/login", "/register"):
+            result = client.post(path, content="x=" + ("a" * 66_000), headers={"Content-Type": "application/x-www-form-urlencoded"})
+            assert result.status_code == 413, path
+
+
+def test_chunked_body_limit_without_content_length(tmp_path):
+    import asyncio
+    from dataclasses import replace
+    import httpx2
+
+    async def scenario():
+        cfg = replace(make_config(tmp_path), max_body_bytes=512)
+        starlette_app = app.build_app(cfg, FakeGenerator())
+        transport = httpx2.ASGITransport(app=starlette_app)
+
+        async def chunks(size):
+            yield b"a" * (size // 2)
+            yield b"b" * (size - size // 2 + 1)
+
+        async with httpx2.AsyncClient(transport=transport, base_url=BASE) as client:
+            r_mcp = await client.post("/mcp", headers=bearer(PASSWORD), content=chunks(512))
+            assert r_mcp.status_code == 413
+            r_login = await client.post("/login", content=chunks(65_536))
+            assert r_login.status_code == 413
+
+    asyncio.run(scenario())
+
+
+def test_admission_rejects_when_max_pending_reached():
+    import asyncio
+    from image_mcp.admission import Admission
+
+    async def scenario():
+        gate = Admission(limit=1, max_pending=2)
+        started, release = asyncio.Event(), asyncio.Event()
+
+        async def hold(abandoned):
+            started.set()
+            await release.wait()
+            return "ok"
+
+        first = asyncio.create_task(gate.run(hold))
+        await started.wait()
+        second = asyncio.create_task(gate.run(hold))
+        third = None
+        try:
+            for _ in range(50):
+                if gate.pending == 2:
+                    break
+                await asyncio.sleep(0)
+            assert gate.pending == 2
+            third = asyncio.create_task(gate.run(hold))
+            try:
+                await asyncio.wait_for(asyncio.shield(third), timeout=0.5)
+            except ValueError as error:
+                assert "busy" in str(error)
+            except TimeoutError:
+                third.cancel()
+                pytest.fail("Admission accepted a caller past max_pending instead of rejecting immediately")
+            else:
+                pytest.fail("Admission accepted a caller past max_pending instead of rejecting immediately")
+            release.set()
+            assert await asyncio.gather(first, second) == ["ok", "ok"]
+            assert gate.pending == 0
+        finally:
+            release.set()
+            pending_tasks = [t for t in (first, second, third) if t is not None]
+            await asyncio.gather(*pending_tasks, return_exceptions=True)
+
+    asyncio.run(scenario())
+
+
+def test_queue_prepare_rejects_non_dict_item_and_provider_rejects_non_json_keys(tmp_path):
+    from image_mcp.jobs import Queue
+
+    queue = Queue(lambda project, **kw: kw, lambda *a: None)
+    with pytest.raises(ValueError, match="object"):
+        queue.prepare("default", "not-a-dict", False, {})
+    with pytest.raises(ValueError, match="PROJECT_KEY_HASHES"):
+        oauth.SingleUserOAuthProvider(PASSWORD, tmp_path / "oauth.json", BASE, project_keys={"demo": object()})  # type: ignore[dict-item]

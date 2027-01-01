@@ -26,6 +26,22 @@ def request(**changes):
     return replace(core.ImageRequest("A simple still life", flux.DEFAULT_MODEL), **changes)
 
 
+def test_validate_rejects_mismatched_provider():
+    with pytest.raises(core.ImageError, match="provider"):
+        flux.validate(request(provider="openai"))
+
+
+def test_decode_raster_composites_transparent_rgba_onto_white_for_jpeg():
+    from image_mcp import provider_common
+
+    buf = io.BytesIO()
+    Image.new("RGBA", (32, 32), (10, 200, 30, 0)).save(buf, "PNG")
+    converted = provider_common.decode_raster(buf.getvalue(), request(output_format="jpeg"))
+    with Image.open(io.BytesIO(converted.data)) as out:
+        pixel = out.convert("RGB").getpixel((0, 0))
+    assert min(pixel) >= 250, pixel
+
+
 def ready(cost=2.5):
     return {"id": TASK_ID, "status": "Ready", "cost": cost, "result": {"sample": SAMPLE}}
 
