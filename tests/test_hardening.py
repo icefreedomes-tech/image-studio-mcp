@@ -239,3 +239,63 @@ def test_invalid_non_paid_and_queue_inputs_return_clear_tool_errors(tmp_path):
 
         unknown_cancel = call(client, {"job": "missing"}, bearer(PASSWORD), "cancel_job").json()["result"]
         assert unknown_cancel["isError"] and "unknown job" in unknown_cancel["content"][0]["text"].lower()
+
+
+def test_non_mcp_endpoints_enforce_64kib_body_limit(tmp_path):
+    from dataclasses import replace
+
+    cfg = replace(make_config(tmp_path), max_body_bytes=20 * 1024**2)
+    with make_client(cfg, FakeGenerator()) as client:
+        for path in ("/login", "/register"):
+            result = client.post(path, content="x=" + ("a" * 66_000), headers={"Content-Type": "application/x-www-form-urlencoded"})
+            assert result.status_code == 413, path
+
+
+def test_chunked_body_limit_without_content_length(tmp_path):
+    import asyncio
+    from dataclasses import replace
+    import httpx2
+
+    async def scenario():
+        cfg = replace(make_config(tmp_path), max_body_bytes=512)
+        starlette_app = app.build_app(cfg, FakeGenerator())
+        transport = httpx2.ASGITransport(app=starlette_app)
+
+        async def chunks(size):
+            yield b"a" * (size // 2)
+            yield b"b" * (size - size // 2 + 1)
+
+        async with httpx2.AsyncClient(transport=transport, base_url=BASE) as client:
+            r_mcp = await client.post("/mcp", headers=bearer(PASSWORD), content=chunks(512))
+            assert r_mcp.status_code == 413
+            r_login = await client.post("/login", content=chunks(65_536))
+            assert r_login.status_code == 413
+
+    asyncio.run(scenario())
+
+
+def test_admission_rejects_when_max_pending_reached():
+    import asyncio
+    from image_mcp.admission import Admission
+
+    async def scenario():
+        gate = Admission(limit=1, max_pending=2)
+        started, release = asyncio.Event(), asyncio.Event()
+
+        async def hold(abandoned):
+            started.set()
+            await release.wait()
+            return "ok"
+
+        first = asyncio.create_task(gate.run(hold))
+        await started.wait()
+        second = asyncio.create_task(gate.run(hold))
+        await asyncio.sleep(0.01)
+        assert gate.pending == 2
+        with pytest.raises(ValueError, match="busy"):
+            await gate.run(hold)
+        release.set()
+        assert await asyncio.gather(first, second) == ["ok", "ok"]
+        assert gate.pending == 0
+
+    asyncio.run(scenario())
