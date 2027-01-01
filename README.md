@@ -1,5 +1,7 @@
 # Image Studio MCP
 
+[![Image Studio MCP server](https://mcprush.com/badge/icefreedomes-tech-image-studio-mcp/card.svg)](https://mcprush.com/to/icefreedomes-tech-image-studio-mcp?ref=badge)
+
 **One image library across your MCP clients.**
 
 Upload a product photograph in one client, generate a background, then combine the two in another. Return to the same project to compare previews, recover the original and inspect the prompt and settings behind each result.
