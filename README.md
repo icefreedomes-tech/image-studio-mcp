@@ -301,20 +301,28 @@ flowchart LR
 | Component | Responsibility |
 | --- | --- |
 | [app.py](image_mcp/app.py) | Python MCP SDK, Starlette routes and Uvicorn. Authenticates calls, checks project access and coordinates work. |
-| [core.py](image_mcp/core.py) | Validates requests, calls the Images API with Python's HTTP library and uses Pillow for raster checks and previews. |
-| [oauth.py](image_mcp/oauth.py) | Registers clients, issues and rotates tokens, checks bearer credentials and revokes sessions. |
-| [library.py](image_mcp/library.py) | Imports files and exposes project history, storage and access controls. |
-| [ledger.py](image_mcp/ledger.py) | Records attempts, file ownership, settings and costs in SQLite. |
-| [jobs.py](image_mcp/jobs.py) | Resolves profiles and runs batches using asyncio. |
-| [tests](tests) | pytest and HTTP test clients exercise the service with synthetic images and a fake provider. |
+| [router.py](image_mcp/router.py) | Resolves explicit provider/model choices and routes each request to exactly one configured adapter. |
+| [core.py](image_mcp/core.py) | Validates OpenAI requests, calls the Images API, checks SVG/GIF/raster outputs and builds previews. |
+| [provider_common.py](image_mcp/provider_common.py) | Shared HTTPS/no-redirect transport, bounded reads, safe usage filtering and raster normalization for provider adapters. |
+| [provider_gemini.py](image_mcp/provider_gemini.py) | Google Gemini Nano Banana adapter using stateless Interactions API requests with `store=false`. |
+| [provider_grok.py](image_mcp/provider_grok.py) | xAI Grok Imagine 2.0 adapter with inline references, moderation checks and ratio-drift warnings. |
+| [provider_flux.py](image_mcp/provider_flux.py) | Black Forest Labs FLUX.2 adapter with async polling, strict host validation and credential-free delivery downloads. |
+| [oauth.py](image_mcp/oauth.py) | Registers clients, parses `PROJECT_KEY_HASHES`, enforces atomic login lockout, issues/rotates tokens and revokes access. |
+| [library.py](image_mcp/library.py) | Imports uploads and exposes project history, previews, storage and access-controlled deletion/revocation tools. |
+| [ledger.py](image_mcp/ledger.py) | Records attempts, file ownership, settings and USD estimates in SQLite. |
+| [jobs.py](image_mcp/jobs.py) | Resolves OpenAI profiles and runs bounded in-memory batch jobs using asyncio. |
+| [admission.py](image_mcp/admission.py) | Bounds concurrent and pending execution while preserving leases for disconnected in-flight requests. |
+| [limits.py](image_mcp/limits.py) | Enforces request body caps on `/mcp` and separate 64 KiB caps on non-MCP endpoints, including chunked streams. |
+| [effects.py](image_mcp/effects.py) | Declares MCP `ToolAnnotations` hints for read, upload, paid, removal and sign-out tools. |
+| [tests](tests) | pytest and HTTP test clients exercise the service with synthetic images and fake providers. |
 
 [requirements.txt](requirements.txt) and [constraints.txt](constraints.txt) pin the Linux runtime packages. Windows also installs colorama and the MCP SDK's pywin32 dependency. Its exact version can vary. Test dependencies live in [requirements-dev.txt](requirements-dev.txt). The Docker base image is pinned to a digest.
 
 ## Run locally
 
-Use Python 3.12 and Windows PowerShell. Start in the source root. The full test suite requires Git, including when run from a source archive. It needs no credentials or paid API calls.
+Use Python 3.12 and Windows PowerShell. Start in the source root. The full test suite requires the `git` CLI on `PATH`, including when run from a source archive. It needs no credentials or paid API calls.
 
-If you downloaded a source archive, [verify it first](#verifying-a-distribution). Extract it outside any Git working tree and open the extracted `image-studio-mcp` directory. Only for this standalone copy, initialize a local repository so the private-file check below can use the bundled `.gitignore`. This creates no remote.
+If you downloaded a source archive, [verify it first](#verifying-a-distribution). Extract it outside any Git working tree and open the extracted `image-studio-mcp` directory. The test suite runs without initializing a repo there; initialize a local repository only so the private-file `.env` check below can use the bundled `.gitignore`. This creates no remote.
 
 ```powershell
 git init --quiet
@@ -386,22 +394,22 @@ HOST=127.0.0.1 PORT=8000 PUBLIC_BASE_URL=http://127.0.0.1:8000 .venv/bin/python 
 
 In another terminal, run `curl -fsS http://127.0.0.1:8000/health`. Connect to `http://127.0.0.1:8000/mcp` from a local client. Close the server shell when finished.
 
-### Published Docker image (v1.1.0)
+### Published Docker image (v1.1.0; v1.1.1 pending publication)
 
-A signed `linux/amd64` image is available in [GitHub Container Registry](https://github.com/icefreedomes-tech/image-studio-mcp/pkgs/container/image-studio-mcp). It is built from the independently verified v1.1.0 source archive (commit `28ed8d2737506090c5072caf69da92afc79719c2`), not from a moving branch. It is also registered in the [official MCP Registry](https://registry.modelcontextprotocol.io/?q=io.github.icefreedomes-tech%2Fimage-studio-mcp).
+The current published signed `linux/amd64` image in [GitHub Container Registry](https://github.com/icefreedomes-tech/image-studio-mcp/pkgs/container/image-studio-mcp) is **v1.1.0** (commit `28ed8d2737506090c5072caf69da92afc79719c2`), also listed in the [official MCP Registry](https://registry.modelcontextprotocol.io/?q=io.github.icefreedomes-tech%2Fimage-studio-mcp). Version `1.1.1` builds from source below until its separate OCI publication and attestation are approved.
 
-Use the exact published digest below. With GitHub CLI installed, verify the signature before pulling or running the image:
+Use the exact published digest below. With GitHub CLI installed, verify the signature before pulling or running the v1.1.0 image (works in Windows PowerShell 5.1 and POSIX shells):
 
-~~~sh
+```powershell
 gh attestation verify oci://ghcr.io/icefreedomes-tech/image-studio-mcp@sha256:9c605fb5b83922c3c188b9ae4ce6477207a854ed0d27aa3c0baf9a10416d41ca -R icefreedomes-tech/image-studio-mcp --signer-workflow icefreedomes-tech/image-studio-mcp/.github/workflows/publish-oci-1.1.0.yml --source-ref refs/heads/release-ready --source-digest 75b383f3c389e5750d04be916ee4222ba56b1523 --deny-self-hosted-runners
 docker pull ghcr.io/icefreedomes-tech/image-studio-mcp@sha256:9c605fb5b83922c3c188b9ae4ce6477207a854ed0d27aa3c0baf9a10416d41ca
-~~~
+```
 
 The [signed build record](https://github.com/icefreedomes-tech/image-studio-mcp/releases/download/v1.1.0/image-build-record.json) links the exact source archive, builder and image digest. Verify it independently using:
 
-~~~sh
+```powershell
 gh attestation verify image-build-record.json -R icefreedomes-tech/image-studio-mcp --signer-workflow icefreedomes-tech/image-studio-mcp/.github/workflows/publish-oci-1.1.0.yml --source-ref refs/heads/release-ready --source-digest 75b383f3c389e5750d04be916ee4222ba56b1523 --deny-self-hosted-runners
-~~~
+```
 
 After configuring your private `.env` from the reviewed source, skip the local build and use the Docker launch command in the next section, replacing only the final `image-studio-mcp:local` image reference with `ghcr.io/icefreedomes-tech/image-studio-mcp@sha256:9c605fb5b83922c3c188b9ae4ce6477207a854ed0d27aa3c0baf9a10416d41ca`.
 
@@ -493,7 +501,7 @@ Back up the full volume before migrations or rollback. For an existing installat
 
 The test suite uses synthetic images and fake provider responses, so it does not spend API credits. It checks request validation, per-project access, OAuth revocation, storage accounting, file lifecycle and the image API boundary. See [CI](.github/workflows/ci.yml) and [security reporting](SECURITY.md). Real provider capabilities depend on your account, model access and the current provider APIs.
 
-MCP requests validate Host against the public origin and Origin against the same origin or explicitly trusted browser origins. A reverse proxy must preserve the configured public Host; do not accept arbitrary forwarded hosts. Direct disconnected clients do not release an in-flight paid request slot early; already submitted work finishes into history when the process remains alive. Queue slow provider calls (particularly FLUX) rather than relying on a long direct HTTP request; Railway and other proxies may close idle connections. There is no automatic paid replay. Direct execution admits two requests, queue preflight admits one bounded reference-loading task, and uploads admit one normalization at a time (up to four pending uploads); no more than 48 MiB reference bytes per request, and provider limits may be lower.
+MCP requests validate Host against the public origin and Origin against the same origin or explicitly trusted browser origins. Uvicorn runs with `proxy_headers=True` and `forwarded_allow_ips="*"` so deployments behind a managed proxy preserve client scheme/IP; a reverse proxy must preserve the configured public Host, and untrusted direct exposure should not rely on forwarded headers. Direct disconnected clients do not release an in-flight paid request slot early; already submitted work finishes into history when the process remains alive. Queue slow provider calls (particularly FLUX) rather than relying on a long direct HTTP request; Railway and other proxies may close idle connections. There is no automatic paid replay. Direct execution admits two requests, queue preflight admits one bounded reference-loading task, and uploads admit one normalization at a time (up to four pending uploads); no more than 48 MiB reference bytes per request, and provider limits may be lower.
 
 Before sharing or deploying, configure a strong random owner credential, project-specific keys where needed, a private persistent volume, TLS, and reasonable usage and storage limits. The default installation is for one trusted owner and its authorized projects. The provider response and partial stream also have a bounded response size. On a restart, the service reconciles interrupted file writes using pending-file records and preserves unrelated legacy files.
 
@@ -529,15 +537,12 @@ public GitHub Releases. No container image or unverified provider behavior is
 certified by the source attestation.
 
 Download the archive from a successful Actions run, then verify it before
-extracting (GitHub CLI installed; use the exact expected branch or tag and commit):
+extracting (GitHub CLI installed; replace `EXPECTED_COMMIT` with the exact commit SHA).
+This single-line command works in Windows PowerShell 5.1 and POSIX shells:
 
-~~~sh
-gh attestation verify image-studio-mcp-source.tar.gz \
-  -R icefreedomes-tech/image-studio-mcp \
-  --signer-workflow icefreedomes-tech/image-studio-mcp/.github/workflows/ci.yml \
-  --source-ref refs/heads/release-ready --source-digest EXPECTED_COMMIT \
-  --deny-self-hosted-runners
-~~~
+```powershell
+gh attestation verify image-studio-mcp-source.tar.gz -R icefreedomes-tech/image-studio-mcp --signer-workflow icefreedomes-tech/image-studio-mcp/.github/workflows/ci.yml --source-ref refs/heads/release-ready --source-digest EXPECTED_COMMIT --deny-self-hosted-runners
+```
 
 For a tagged release replace the source ref with its actual tag. Verify the SHA-256
 against the release or successful verification job output. This proves provenance

@@ -41,7 +41,9 @@ docker run --rm --env-file .env -e DATA_DIR=/data --publish 127.0.0.1:8000:8000 
 
 ### Submission checks for the maintainer
 
-The [MCPRush documentation](https://mcprush.com/docs) says Git import reads the default branch and ignores a branch or commit in the URL. Wait until its public HEAD matches the approved SHA. Include that literal SHA and a durable release link in the installation text before submission. Select the local, free option. Check all imported fields and the 18 tools against discovery. Remove any request for hosted variables, gateway credentials or a remote URL. Recheck the listing after changes. Keep SQLite and files on the user's persistent volume.
+The [MCPRush documentation](https://mcprush.com/docs) says Git import reads the default branch and ignores a branch or commit in the URL. Wait until its public HEAD matches the approved SHA. Include that literal SHA, a durable release link and pinned `gh attestation verify` flags (`--signer-workflow`, `--source-ref`, `--source-digest`, `--deny-self-hosted-runners`) in the installation text before submission. Select the local, free option. Check all imported fields and the 18 tools against discovery. Remove any request for hosted variables, gateway credentials or a remote URL. Recheck the listing after changes. Keep SQLite and files on the user's persistent volume.
+
+External catalog metadata observations (not server architecture changes): on v1.1.0, MCPRush displayed `Transport: stdio`, static tool labels `6 write, 0 network` (`generate_image` and `queue_images` marked `read`), `Verification: repo (-1)` (missing GitHub OIDC SLSA attestations), and "cannot be pinned to a release". The actual runtime exposes Streamable HTTP only, 10 `readOnlyHint=true` tools, 8 non-readOnly tools, and 3 `openWorldHint=true` paid network tools, pinned by tag, commit SHA and signed GHCR digest. Do not alter the server architecture or remove tools to chase scanner scores; request metadata corrections from the catalog maintainer instead.
 
 ## Official MCP Registry
 
