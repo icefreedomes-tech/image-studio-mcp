@@ -290,7 +290,10 @@ def test_admission_rejects_when_max_pending_reached():
         first = asyncio.create_task(gate.run(hold))
         await started.wait()
         second = asyncio.create_task(gate.run(hold))
-        await asyncio.sleep(0.01)
+        for _ in range(50):
+            if gate.pending == 2:
+                break
+            await asyncio.sleep(0)
         assert gate.pending == 2
         with pytest.raises(ValueError, match="busy"):
             await gate.run(hold)
@@ -299,3 +302,13 @@ def test_admission_rejects_when_max_pending_reached():
         assert gate.pending == 0
 
     asyncio.run(scenario())
+
+
+def test_queue_prepare_rejects_non_dict_item_and_provider_rejects_non_json_keys(tmp_path):
+    from image_mcp.jobs import Queue
+
+    queue = Queue(lambda project, **kw: kw, lambda *a: None)
+    with pytest.raises(ValueError, match="object"):
+        queue.prepare("default", "not-a-dict", False, {})
+    with pytest.raises(ValueError, match="PROJECT_KEY_HASHES"):
+        oauth.SingleUserOAuthProvider(PASSWORD, tmp_path / "oauth.json", BASE, project_keys={"demo": object()})  # type: ignore[dict-item]

@@ -60,10 +60,10 @@ def _hash(token: str) -> str:
     return hashlib.sha256(token.encode("utf-8")).hexdigest()
 
 
-def parse_project_key_hashes(raw: str, owner_password: str) -> dict[str, str]:
+def parse_project_key_hashes(raw: str | dict[str, str], owner_password: str) -> dict[str, str]:
     """Validate PROJECT_KEY_HASHES JSON once for both Config.from_env and direct provider setup."""
     try:
-        keys = json.loads(raw)
+        keys = json.loads(raw) if isinstance(raw, str) else raw
         if not isinstance(keys, dict) or any(
             not isinstance(name, str) or not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,62}", name)
             or not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest)
@@ -72,7 +72,7 @@ def parse_project_key_hashes(raw: str, owner_password: str) -> dict[str, str]:
             raise ValueError
         if len(set(keys.values())) != len(keys) or _hash(owner_password) in keys.values():
             raise ValueError
-        return keys
+        return dict(keys)
     except (ValueError, TypeError) as error:
         raise ValueError(
             "PROJECT_KEY_HASHES must map valid project slugs to unique SHA-256 digests, distinct from owner password"
@@ -96,7 +96,7 @@ class SingleUserOAuthProvider:
         base_url: str,
         project_keys: dict[str, str] | None = None,
     ) -> None:
-        raw_keys = os.getenv("PROJECT_KEY_HASHES", "{}") if project_keys is None else json.dumps(project_keys)
+        raw_keys: str | dict[str, str] = os.getenv("PROJECT_KEY_HASHES", "{}") if project_keys is None else project_keys
         self.keys = parse_project_key_hashes(raw_keys, password)
         self.password = password
         self.state_file = state_file

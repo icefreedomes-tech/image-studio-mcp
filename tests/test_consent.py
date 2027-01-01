@@ -45,8 +45,21 @@ def test_decline_returns_to_client_without_password_or_grant(tmp_path):
         assert generator.calls == []
 
 
-def test_concurrent_wrong_logins_lock_out_before_sleep(tmp_path):
+def test_concurrent_wrong_logins_lock_out_before_sleep(tmp_path, monkeypatch):
     async def scenario():
+        locked_sleeping = asyncio.Event()
+        release_sleep = asyncio.Event()
+        sleeps = 0
+        real_sleep = oauth.asyncio.sleep
+
+        async def gated_sleep(_delay):
+            nonlocal sleeps
+            sleeps += 1
+            if sleeps == oauth.MAX_LOGIN_ATTEMPTS:
+                locked_sleeping.set()
+            await release_sleep.wait()
+
+        monkeypatch.setattr(oauth.asyncio, "sleep", gated_sleep)
         starlette_app = app_mod.build_app(make_config(tmp_path), FakeGenerator())
         transport = httpx2.ASGITransport(app=starlette_app)
         async with httpx2.AsyncClient(transport=transport, base_url=BASE) as client:
@@ -72,15 +85,17 @@ def test_concurrent_wrong_logins_lock_out_before_sleep(tmp_path):
                 asyncio.create_task(client.post("/login", data={"request": request_id, "password": f"wrong-{i}"}, follow_redirects=False))
                 for i in range(12)
             ]
-            # Let the first burst enter login_submit, then send the real password before sleep finishes.
-            await asyncio.sleep(0.05)
+            # Wait deterministically until MAX_LOGIN_ATTEMPTS wrong guesses enter sleep.
+            await asyncio.wait_for(locked_sleeping.wait(), timeout=5)
             real = await client.post("/login", data={"request": request_id, "password": PASSWORD}, follow_redirects=False)
+            release_sleep.set()
             wrong = await asyncio.gather(*wrong_tasks)
             statuses = [r.status_code for r in wrong]
             assert real.status_code == 400, f"correct password bypassed lockout: {real.status_code} {real.headers}"
             assert statuses.count(401) == oauth.MAX_LOGIN_ATTEMPTS - 1
             assert statuses.count(403) == 1
             assert statuses.count(400) == 12 - oauth.MAX_LOGIN_ATTEMPTS
+            assert real_sleep is not None
 
     asyncio.run(scenario())
 
