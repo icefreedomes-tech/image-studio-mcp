@@ -290,16 +290,30 @@ def test_admission_rejects_when_max_pending_reached():
         first = asyncio.create_task(gate.run(hold))
         await started.wait()
         second = asyncio.create_task(gate.run(hold))
-        for _ in range(50):
-            if gate.pending == 2:
-                break
-            await asyncio.sleep(0)
-        assert gate.pending == 2
-        with pytest.raises(ValueError, match="busy"):
-            await gate.run(hold)
-        release.set()
-        assert await asyncio.gather(first, second) == ["ok", "ok"]
-        assert gate.pending == 0
+        third = None
+        try:
+            for _ in range(50):
+                if gate.pending == 2:
+                    break
+                await asyncio.sleep(0)
+            assert gate.pending == 2
+            third = asyncio.create_task(gate.run(hold))
+            try:
+                await asyncio.wait_for(asyncio.shield(third), timeout=0.5)
+            except ValueError as error:
+                assert "busy" in str(error)
+            except TimeoutError:
+                third.cancel()
+                pytest.fail("Admission accepted a caller past max_pending instead of rejecting immediately")
+            else:
+                pytest.fail("Admission accepted a caller past max_pending instead of rejecting immediately")
+            release.set()
+            assert await asyncio.gather(first, second) == ["ok", "ok"]
+            assert gate.pending == 0
+        finally:
+            release.set()
+            pending_tasks = [t for t in (first, second, third) if t is not None]
+            await asyncio.gather(*pending_tasks, return_exceptions=True)
 
     asyncio.run(scenario())
 
