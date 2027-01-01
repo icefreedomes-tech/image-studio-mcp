@@ -27,7 +27,7 @@ from starlette.applications import Starlette
 from starlette.requests import Request
 from starlette.responses import FileResponse, PlainTextResponse, Response
 
-from . import core, router as routing, provider_common
+from . import VERSION, core, router as routing, provider_common
 from .ledger import Ledger, DEFAULT_LIMIT, WARNING_PERCENT, estimate
 from . import effects
 from .admission import Admission
@@ -349,6 +349,7 @@ def build_mcp(config: Config, generator: Generator) -> MCPServer:
     )
     mcp = ImageServer(
         "Image Studio MCP",
+        version=VERSION,
         instructions=(
             "Choose a provider and model with list_providers. Never switch providers automatically. "
             "Generation, editing and queued items can cost money. Generate once per request and ask before making variations or "
@@ -622,6 +623,7 @@ def build_mcp(config: Config, generator: Generator) -> MCPServer:
 
     @mcp.custom_route("/health", methods=["GET"])
     async def health(_: Request) -> Response:
+        # X-Image-MCP-Version is the legacy health header schema revision, not the package version.
         return PlainTextResponse("ok", headers={"X-Image-MCP-Version": "3"})
 
     @mcp.custom_route("/i/{name}", methods=["GET"])

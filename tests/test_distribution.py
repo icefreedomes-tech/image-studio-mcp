@@ -52,3 +52,17 @@ def test_catalog_install_uses_verified_checkout_and_same_volume_as_readme():
         assert "image-studio-mcp-data:/data" in doc
         assert doc.count("docker run ") == 1
     assert next(line for line in rush.splitlines() if line.startswith("docker run ")) in readme
+
+
+def test_server_info_version_matches_package_and_manifest(tmp_path):
+    import image_mcp
+    from test_app import PASSWORD, FakeGenerator, bearer, initialize, make_client, make_config
+
+    manifest = json.loads((ROOT / "server.json").read_text(encoding="utf-8"))
+    docker = (ROOT / "Dockerfile").read_text(encoding="utf-8")
+    assert image_mcp.VERSION == manifest["version"] == "1.1.1"
+    assert f'org.opencontainers.image.version="{image_mcp.VERSION}"' in docker
+    with make_client(make_config(tmp_path), FakeGenerator()) as client:
+        response = initialize(client, bearer(PASSWORD))
+    assert response.status_code == 200
+    assert response.json()["result"]["serverInfo"]["version"] == image_mcp.VERSION

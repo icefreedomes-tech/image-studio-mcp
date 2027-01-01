@@ -1,6 +1,6 @@
 # Image Studio MCP catalog drafts
 
-These materials describe a proposed 1.1.0 distribution. Neither listing nor the container is implied to be public. The service runs on the user's own machine. No hosted endpoint or shared credentials are offered.
+These materials describe the proposed 1.1.1 update. Version 1.1.0 is published; the 1.1.1 package and listing update remain pending maintainer approval. The service runs on the user's own machine. No hosted endpoint or shared credentials are offered.
 
 ## MCPRush listing
 
@@ -25,7 +25,7 @@ One owner manages separate project libraries. The owner can read, spend, delete 
 
 ### Installation text for the listing
 
-1. Use the full 40-character commit from the approved version record for 1.1.0. Complete just the [verified checkout](README.md#install-the-reviewed-revision) in a new directory. Return here before configuring or running the server.
+1. Use the full 40-character commit from the approved version record for 1.1.1. Complete just the [verified checkout](README.md#install-the-reviewed-revision) in a new directory. Return here before configuring or running the server.
 2. In that directory copy `.env.example` to a new private `.env`. Set a random `IMAGE_MCP_TOKEN` of at least 32 characters and one or more provider credentials. For project-only clients, [configure PROJECT_KEY_HASHES](README.md#project-access) before starting Docker. Keep all values local. Do not send them to the directory or to an agent.
 3. Build the image and start it from the verified source root. These commands work in PowerShell and POSIX shells. Stop if the build fails. Use a new volume for a new instance.
 
@@ -47,7 +47,7 @@ The [MCPRush documentation](https://mcprush.com/docs) says Git import reads the 
 
 [server.json](server.json) describes a local Docker package with Streamable HTTP. It declares no shared remote. The [Registry package rules](https://modelcontextprotocol.io/registry/package-types) support GHCR and require the server name to match the image label. [GitHub documents free public package use](https://docs.github.com/en/billing/concepts/product-billing/github-packages). Treat any private storage or runner fees separately. No commercial hosting is required.
 
-1. Reserve the version only after checking namespace ownership, tag availability and approval. The proposed identifier is `ghcr.io/icefreedomes-tech/image-studio-mcp:1.1.0`. Change the version everywhere and repeat verification if it is taken.
+1. Reserve the version only after checking namespace ownership, tag availability and approval. The proposed identifier is `ghcr.io/icefreedomes-tech/image-studio-mcp:1.1.1`. Change the version everywhere and repeat verification if it is taken.
 2. After separate publication approval, build from the verified archive. Record and verify the image digest, platform, source revision and image provenance independently. Inspect the final image for `io.modelcontextprotocol.server.name=io.github.icefreedomes-tech/image-studio-mcp`. A source attestation covers only the archive.
 3. Confirm an anonymous pull resolves to the recorded public digest and run the local installation from that digest. Verify loopback binding, persistence and the client handshake. A package installer must support Docker arguments, named volumes and local HTTP. Use the source steps if it cannot.
 4. Follow the [publisher quickstart](https://modelcontextprotocol.io/registry/quickstart) and [GitHub namespace authentication](https://modelcontextprotocol.io/registry/authentication). Validate the manifest and ownership against the published package. Submit only after explicit registration approval and inspect the resulting record. Never include a real credential in metadata.
