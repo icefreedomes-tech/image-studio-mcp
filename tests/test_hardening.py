@@ -215,3 +215,27 @@ def test_config_from_env_passes_project_key_hashes_without_global_env(tmp_path, 
     })
     with make_client(cfg, FakeGenerator()) as client:
         assert json.loads(invoke(client, "get_storage", key=secret, project="isolated"))["originals"] == 0
+
+
+def test_invalid_non_paid_and_queue_inputs_return_clear_tool_errors(tmp_path):
+    with make_client(make_config(tmp_path), FakeGenerator()) as client:
+        bad_project = call(client, {"project": "default", "items": [{"prompt": "x", "project": "other"}]}, bearer(PASSWORD), "queue_images").json()["result"]
+        assert bad_project["isError"] and "project" in bad_project["content"][0]["text"].lower()
+
+        missing_prompt = call(client, {"project": "default", "items": [{}]}, bearer(PASSWORD), "queue_images").json()["result"]
+        assert missing_prompt["isError"] and "prompt" in missing_prompt["content"][0]["text"].lower()
+
+        bad_item_type = call(client, {"project": "default", "items": ["not-a-dict"]}, bearer(PASSWORD), "queue_images").json()["result"]
+        assert bad_item_type["isError"] and "dictionary" in bad_item_type["content"][0]["text"].lower()
+
+        unknown_key = call(client, {"project": "nonexistent", "confirm": True}, bearer(PASSWORD), "revoke_project_keys").json()["result"]
+        assert unknown_key["isError"] and "no configured" in unknown_key["content"][0]["text"].lower()
+
+        bad_upload = call(client, {"data": base64.b64encode(b"not-an-image").decode()}, bearer(PASSWORD), "upload_image").json()["result"]
+        assert bad_upload["isError"] and "readable" in bad_upload["content"][0]["text"].lower()
+
+        unknown_get = call(client, {"job": "missing"}, bearer(PASSWORD), "get_job").json()["result"]
+        assert unknown_get["isError"] and "unknown job" in unknown_get["content"][0]["text"].lower()
+
+        unknown_cancel = call(client, {"job": "missing"}, bearer(PASSWORD), "cancel_job").json()["result"]
+        assert unknown_cancel["isError"] and "unknown job" in unknown_cancel["content"][0]["text"].lower()

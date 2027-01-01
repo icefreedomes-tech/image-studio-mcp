@@ -144,7 +144,12 @@ def decode_raster(data: bytes, request: core.ImageRequest, expected=None, claime
             if image.format != core.PIL_FORMATS[fmt]:
                 buffer = io.BytesIO()
                 oriented = ImageOps.exif_transpose(image)
-                normalized = oriented.convert("RGBA" if alpha and fmt != "jpeg" else "RGB")
+                if alpha and fmt == "jpeg":
+                    rgba = oriented.convert("RGBA")
+                    normalized = Image.new("RGB", rgba.size, (255, 255, 255))
+                    normalized.paste(rgba, mask=rgba.getchannel("A"))
+                else:
+                    normalized = oriented.convert("RGBA" if alpha and fmt != "jpeg" else "RGB")
                 normalized.info.clear()
                 normalized.save(buffer, format=core.PIL_FORMATS[fmt])
                 data = buffer.getvalue()

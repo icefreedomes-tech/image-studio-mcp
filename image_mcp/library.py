@@ -7,8 +7,9 @@ import re
 from shutil import disk_usage
 
 from mcp.server.auth.middleware.auth_context import get_access_token
+from mcp.server.mcpserver.exceptions import ToolError
 from mcp_types import ImageContent
-from PIL import Image, ImageOps
+from PIL import Image, ImageOps, UnidentifiedImageError
 
 from . import core
 from . import effects
@@ -35,19 +36,22 @@ def uploaded(data):
     if len(data) > 16 * 1024**2:
         raise ValueError("upload exceeds 12 MiB")
     raw = base64.b64decode(data, validate=True)
-    with Image.open(io.BytesIO(raw), formats=["PNG", "JPEG", "WEBP"]) as source:
-        if source.width * source.height > 16_000_000 or getattr(source, "is_animated", False):
-            raise ValueError("provide a still image up to 16 megapixels")
-        fmt = source.format
-        image = ImageOps.exif_transpose(source)
-        alpha = "A" in image.getbands() or "transparency" in image.info
-        image = image.convert("RGBA" if alpha else "RGB")
-        image.info.clear()
-        buf = io.BytesIO()
-        image.save(buf, format=fmt, quality=98, lossless=True)
-        if buf.tell() > 12 * 1024**2:
-            raise ValueError("normalized image exceeds 12 MiB")
-        return core.GeneratedImage(buf.getvalue(), fmt.lower(), *image.size)
+    try:
+        with Image.open(io.BytesIO(raw), formats=["PNG", "JPEG", "WEBP"]) as source:
+            if source.width * source.height > 16_000_000 or getattr(source, "is_animated", False):
+                raise ValueError("provide a still image up to 16 megapixels")
+            fmt = source.format
+            image = ImageOps.exif_transpose(source)
+            alpha = "A" in image.getbands() or "transparency" in image.info
+            image = image.convert("RGBA" if alpha else "RGB")
+            image.info.clear()
+            buf = io.BytesIO()
+            image.save(buf, format=fmt, quality=98, lossless=True)
+            if buf.tell() > 12 * 1024**2:
+                raise ValueError("normalized image exceeds 12 MiB")
+            return core.GeneratedImage(buf.getvalue(), fmt.lower(), *image.size)
+    except (UnidentifiedImageError, OSError, SyntaxError, Image.DecompressionBombError) as error:
+        raise ValueError("provide a readable still PNG, JPEG or WebP") from error
 
 
 def library_tools(mcp, cfg, ledger, provider, save, pattern, storage_lock, cleanup, committed):
@@ -97,28 +101,34 @@ def library_tools(mcp, cfg, ledger, provider, save, pattern, storage_lock, clean
         Uses local storage without contacting a provider. The link needs project access
         unless public links are enabled.
         """
-        access(project)
+        try:
+            access(project)
 
-        async def normalize(abandoned):
-            if abandoned.is_set():
-                raise ValueError("upload cancelled")
-            image = await asyncio.to_thread(uploaded, data)
-            if abandoned.is_set():
-                raise ValueError("upload cancelled")
-            token = get_access_token()
-            if token is None or not await provider.load_access_token(token.token):
-                raise ValueError("access revoked")
-            if abandoned.is_set():
-                raise ValueError("upload cancelled")
-            return await asyncio.to_thread(save_upload, image, project)
+            async def normalize(abandoned):
+                if abandoned.is_set():
+                    raise ValueError("upload cancelled")
+                image = await asyncio.to_thread(uploaded, data)
+                if abandoned.is_set():
+                    raise ValueError("upload cancelled")
+                token = get_access_token()
+                if token is None or not await provider.load_access_token(token.token):
+                    raise ValueError("access revoked")
+                if abandoned.is_set():
+                    raise ValueError("upload cancelled")
+                return await asyncio.to_thread(save_upload, image, project)
 
-        return await upload_admission.run(normalize)
+            return await upload_admission.run(normalize)
+        except (ValueError, core.ImageError) as error:
+            raise ToolError(str(error)) from error
 
     @mcp.tool(annotations=effects.READ)
     def get_image_info(image: str, project: str = "default") -> str:
         """Read the project record for an original, including prompts, settings, usage and links."""
-        path, info = lookup(project, image)
-        return json.dumps(dict(current_links(info), bytes=path.stat().st_size))
+        try:
+            path, info = lookup(project, image)
+            return json.dumps(dict(current_links(info), bytes=path.stat().st_size))
+        except (ValueError, core.ImageError) as error:
+            raise ToolError(str(error)) from error
 
     @mcp.tool(annotations=effects.READ)
     def get_image_preview(image: str, project: str = "default") -> list[ImageContent]:
@@ -127,27 +137,30 @@ def library_tools(mcp, cfg, ledger, provider, save, pattern, storage_lock, clean
         Works for completed queued images, without the client fetching a private URL.
         Supply the original URL or filename. SVG and missing previews are not supported.
         """
-        with storage_lock:
-            original, _ = lookup(project, image)
-            if original.suffix == ".svg":
-                raise ValueError("this image has no raster preview")
-            path = original.with_suffix(".jpg")
-            if not path.is_file():
-                raise ValueError("this image has no raster preview")
-            try:
-                if path.stat().st_size > MAX_PREVIEW_BYTES:
-                    raise ValueError("stored preview exceeds size limit")
-                with path.open("rb") as source:
-                    data = source.read(MAX_PREVIEW_BYTES + 1)
-                if not data or len(data) > MAX_PREVIEW_BYTES:
-                    raise ValueError("stored preview exceeds size limit or is empty")
-                with Image.open(io.BytesIO(data), formats=["JPEG"]) as preview:
-                    if max(preview.size) > core.PREVIEW_LONGEST_SIDE or getattr(preview, "is_animated", False):
-                        raise ValueError("stored preview dimensions exceed limits")
-                    preview.load()
-            except (OSError, Image.DecompressionBombError) as exc:
-                raise ValueError("stored preview is not a readable JPEG") from exc
-        return [ImageContent(type="image", data=base64.b64encode(data).decode("ascii"), mime_type="image/jpeg")]
+        try:
+            with storage_lock:
+                original, _ = lookup(project, image)
+                if original.suffix == ".svg":
+                    raise ValueError("this image has no raster preview")
+                path = original.with_suffix(".jpg")
+                if not path.is_file():
+                    raise ValueError("this image has no raster preview")
+                try:
+                    if path.stat().st_size > MAX_PREVIEW_BYTES:
+                        raise ValueError("stored preview exceeds size limit")
+                    with path.open("rb") as source:
+                        data = source.read(MAX_PREVIEW_BYTES + 1)
+                    if not data or len(data) > MAX_PREVIEW_BYTES:
+                        raise ValueError("stored preview exceeds size limit or is empty")
+                    with Image.open(io.BytesIO(data), formats=["JPEG"]) as preview:
+                        if max(preview.size) > core.PREVIEW_LONGEST_SIDE or getattr(preview, "is_animated", False):
+                            raise ValueError("stored preview dimensions exceed limits")
+                        preview.load()
+                except (OSError, Image.DecompressionBombError) as exc:
+                    raise ValueError("stored preview is not a readable JPEG") from exc
+            return [ImageContent(type="image", data=base64.b64encode(data).decode("ascii"), mime_type="image/jpeg")]
+        except (ValueError, core.ImageError) as error:
+            raise ToolError(str(error)) from error
 
     @mcp.tool(annotations=effects.REMOVE)
     def delete_image(image: str, confirm: bool, project: str = "default") -> str:
@@ -155,35 +168,47 @@ def library_tools(mcp, cfg, ledger, provider, save, pattern, storage_lock, clean
 
         Requires confirm=true. Accounting history remains and spent attempts are not refunded.
         """
-        if not confirm:
-            raise ValueError("confirmation required")
-        with storage_lock:
-            # Keep ownership until both unlinks succeed, including across a restart.
-            path, _ = lookup(project, image, deleting=True)
-            path.with_suffix(".jpg").unlink(missing_ok=True)
-            path.unlink(missing_ok=True)
-            ledger.forget(project, path.name)
-        return "Removed. Accounting history retained."
+        try:
+            if not confirm:
+                raise ValueError("confirmation required")
+            with storage_lock:
+                # Keep ownership until both unlinks succeed, including across a restart.
+                path, _ = lookup(project, image, deleting=True)
+                path.with_suffix(".jpg").unlink(missing_ok=True)
+                path.unlink(missing_ok=True)
+                ledger.forget(project, path.name)
+            return "Removed. Accounting history retained."
+        except (ValueError, core.ImageError) as error:
+            raise ToolError(str(error)) from error
 
     @mcp.tool(annotations=effects.READ)
     def get_storage(project: str = "default") -> str:
         """Count tracked project images and bytes including previews. Owners also see free disk space."""
-        owner = access(project)
-        paths = [cfg.image_dir / name for name in ledger.files(project)]
-        total = sum(p.stat().st_size for path in paths for p in (path, path.with_suffix(".jpg")) if p.exists())
-        return json.dumps(dict(originals=len(paths), bytes=total, free=disk_usage(cfg.data_dir).free if owner else None))
+        try:
+            owner = access(project)
+            paths = [cfg.image_dir / name for name in ledger.files(project)]
+            total = sum(p.stat().st_size for path in paths for p in (path, path.with_suffix(".jpg")) if p.exists())
+            return json.dumps(dict(originals=len(paths), bytes=total, free=disk_usage(cfg.data_dir).free if owner else None))
+        except (ValueError, core.ImageError) as error:
+            raise ToolError(str(error)) from error
 
     @mcp.tool(annotations=effects.READ)
     def get_history(project: str = "default", limit: int = 10, offset: int = 0) -> str:
         """Most recent attempts and uploads, including prompts and result links. Up to 50 at once."""
-        access(project)
-        return json.dumps([current_links(row) for row in ledger.history(project, limit, offset)])
+        try:
+            access(project)
+            return json.dumps([current_links(row) for row in ledger.history(project, limit, offset)])
+        except (ValueError, core.ImageError) as error:
+            raise ToolError(str(error)) from error
 
     @mcp.tool(annotations=effects.READ)
     def get_usage(project: str = "default") -> str:
         """UTC month usage. Standard USD estimate excludes unpriced calls and cache discounts."""
-        access(project)
-        return json.dumps(ledger.usage(project))
+        try:
+            access(project)
+            return json.dumps(ledger.usage(project))
+        except (ValueError, core.ImageError) as error:
+            raise ToolError(str(error)) from error
 
     @mcp.tool(annotations=effects.READ)
     def get_budget() -> str:
@@ -195,13 +220,19 @@ def library_tools(mcp, cfg, ledger, provider, save, pattern, storage_lock, clean
         """Owner only. Confirm before ending all OAuth sessions and pending logins, including
         your own OAuth access. Static owner and project credentials remain valid.
         """
-        admin(confirm)
-        provider.sign_out()
-        return "OAuth sessions revoked"
+        try:
+            admin(confirm)
+            provider.sign_out()
+            return "OAuth sessions revoked"
+        except (ValueError, core.ImageError) as error:
+            raise ToolError(str(error)) from error
 
     @mcp.tool(annotations=effects.REMOVE)
     def revoke_project_keys(project: str, confirm: bool) -> str:
         """Owner only. Confirm before disabling the project's bearer key for all its clients until rotated."""
-        admin(confirm)
-        provider.disable_project(project)
-        return "Project key disabled"
+        try:
+            admin(confirm)
+            provider.disable_project(project)
+            return "Project key disabled"
+        except (ValueError, core.ImageError) as error:
+            raise ToolError(str(error)) from error

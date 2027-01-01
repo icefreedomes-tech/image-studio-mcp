@@ -68,6 +68,8 @@ def _dimensions(size: str) -> tuple[int, int] | None:
 def validate(request: core.ImageRequest) -> None:
     if request.model not in MODELS:
         raise core.ImageError("unsupported FLUX model")
+    if getattr(request, "provider", None) not in (None, "flux"):
+        raise core.ImageError("FLUX model and provider disagree")
     common.validate_common(request, max_references=_MAX_REFERENCES[request.model])
     common.reject_options(request, _UNSUPPORTED)
     if request.n != 1:

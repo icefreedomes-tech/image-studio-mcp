@@ -66,6 +66,12 @@ class Queue:
         return job
 
     def prepare(self, project, item, progress, state):
+        if not isinstance(item, dict):
+            raise ValueError("each queue item must be an object")
+        if "project" in item:
+            raise ValueError("set project on queue_images, not inside items")
+        if "prompt" not in item:
+            raise ValueError("each queue item requires a prompt")
         if any(field in item and item[field] is None for field in ("images", "n")):
             raise ValueError("omit images or n instead of passing null")
         req = self.build(project=project, **item)
@@ -137,12 +143,22 @@ def job_tools(mcp, queue, router):
     @mcp.tool(annotations=effects.READ)
     async def get_job(job: str) -> str:
         """Inspect status, latest partial_jpeg (base64) and result links."""
-        return json.dumps(queue.lookup(job))
+        try:
+            return json.dumps(queue.lookup(job))
+        except KeyError as error:
+            raise ToolError("unknown job") from error
+        except ValueError as error:
+            raise ToolError(str(error)) from error
 
     @mcp.tool(annotations=effects.REMOVE)
     async def cancel_job(job: str) -> str:
         """Cancel remaining items in this project job. A running item can finish and still count."""
-        state = queue.lookup(job)
+        try:
+            state = queue.lookup(job)
+        except KeyError as error:
+            raise ToolError("unknown job") from error
+        except ValueError as error:
+            raise ToolError(str(error)) from error
         if state["status"] in ("running", "queued"):
             state["status"] = "cancelled"
         return state["status"]

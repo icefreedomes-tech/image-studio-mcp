@@ -351,6 +351,8 @@ class SingleUserOAuthProvider:
 
     def disable_project(self, project):
         with self._lock:
+            if project not in self.keys:
+                raise ValueError("no configured bearer key for project")
             self.disabled.add(self.keys[project])
             self.revoked.parent.mkdir(parents=True, exist_ok=True)
             temporary = self.revoked.with_suffix(".tmp")
