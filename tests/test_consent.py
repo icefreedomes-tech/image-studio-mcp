@@ -1,8 +1,12 @@
 """Ordinary owner consent and cancellation through the public OAuth endpoints."""
 
+import asyncio
 from urllib.parse import parse_qs, urlparse
 
-from test_app import CALLBACK, FakeGenerator, bearer, initialize, make_client, make_config, register, sign_in, start_login
+import httpx2
+
+from image_mcp import app as app_mod, oauth
+from test_app import BASE, CALLBACK, PASSWORD, FakeGenerator, bearer, initialize, make_client, make_config, register, sign_in, start_login
 
 
 def test_owner_consent_discloses_access_before_sign_in(tmp_path):
@@ -39,3 +43,73 @@ def test_decline_returns_to_client_without_password_or_grant(tmp_path):
         assert "name=decision value=deny" in deny_form and "name=password" not in deny_form
         assert sign_in(client)["access_token"]
         assert generator.calls == []
+
+
+def test_concurrent_wrong_logins_lock_out_before_sleep(tmp_path):
+    async def scenario():
+        starlette_app = app_mod.build_app(make_config(tmp_path), FakeGenerator())
+        transport = httpx2.ASGITransport(app=starlette_app)
+        async with httpx2.AsyncClient(transport=transport, base_url=BASE) as client:
+            reg = await client.post("/register", json={
+                "client_name": "ConcurrencyProbe",
+                "redirect_uris": [CALLBACK],
+                "token_endpoint_auth_method": "none",
+            })
+            assert reg.status_code == 201
+            cid = reg.json()["client_id"]
+            auth = await client.get("/authorize", params={
+                "response_type": "code",
+                "client_id": cid,
+                "redirect_uri": CALLBACK,
+                "code_challenge": "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM",
+                "code_challenge_method": "S256",
+                "state": "race",
+                "resource": f"{BASE}/mcp",
+            }, follow_redirects=False)
+            request_id = parse_qs(urlparse(auth.headers["location"]).query)["request"][0]
+
+            wrong_tasks = [
+                asyncio.create_task(client.post("/login", data={"request": request_id, "password": f"wrong-{i}"}, follow_redirects=False))
+                for i in range(12)
+            ]
+            # Let the first burst enter login_submit, then send the real password before sleep finishes.
+            await asyncio.sleep(0.05)
+            real = await client.post("/login", data={"request": request_id, "password": PASSWORD}, follow_redirects=False)
+            wrong = await asyncio.gather(*wrong_tasks)
+            statuses = [r.status_code for r in wrong]
+            assert real.status_code == 400, f"correct password bypassed lockout: {real.status_code} {real.headers}"
+            assert statuses.count(401) == oauth.MAX_LOGIN_ATTEMPTS - 1
+            assert statuses.count(403) == 1
+            assert statuses.count(400) == 12 - oauth.MAX_LOGIN_ATTEMPTS
+
+    asyncio.run(scenario())
+
+
+def test_concurrent_valid_logins_issue_single_code(tmp_path):
+    async def scenario():
+        starlette_app = app_mod.build_app(make_config(tmp_path), FakeGenerator())
+        transport = httpx2.ASGITransport(app=starlette_app)
+        async with httpx2.AsyncClient(transport=transport, base_url=BASE) as client:
+            reg = await client.post("/register", json={
+                "client_name": "DoubleSubmit",
+                "redirect_uris": [CALLBACK],
+                "token_endpoint_auth_method": "none",
+            })
+            cid = reg.json()["client_id"]
+            auth = await client.get("/authorize", params={
+                "response_type": "code",
+                "client_id": cid,
+                "redirect_uri": CALLBACK,
+                "code_challenge": "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM",
+                "code_challenge_method": "S256",
+                "state": "single-use",
+                "resource": f"{BASE}/mcp",
+            }, follow_redirects=False)
+            request_id = parse_qs(urlparse(auth.headers["location"]).query)["request"][0]
+            first, second = await asyncio.gather(
+                client.post("/login", data={"request": request_id, "password": PASSWORD}, follow_redirects=False),
+                client.post("/login", data={"request": request_id, "password": PASSWORD}, follow_redirects=False),
+            )
+            assert sorted([first.status_code, second.status_code]) == [302, 400]
+
+    asyncio.run(scenario())
