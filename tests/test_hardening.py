@@ -182,3 +182,36 @@ def test_database_finish_failure_discards_uncommitted_files(tmp_path, monkeypatc
         assert call(client, {"prompt": "test"}, bearer(PASSWORD)).json()["result"]["isError"]
         assert not list(cfg.image_dir.glob("*"))
         assert json.loads(invoke(client, "get_budget"))["used"] == 1
+
+
+@pytest.mark.parametrize("raw", [
+    "not-json",
+    "[]",
+    '{"Invalid":"' + "a" * 64 + '"}',
+    '{"demo":"not-a-digest"}',
+    json.dumps({"demo": hashlib.sha256(PASSWORD.encode()).hexdigest()}),
+    json.dumps({"a": "b" * 64, "c": "b" * 64}),
+])
+def test_config_from_env_rejects_invalid_project_key_hashes(tmp_path, raw):
+    with pytest.raises(app.ConfigError, match="PROJECT_KEY_HASHES"):
+        app.Config.from_env({
+            "IMAGE_MCP_TOKEN": PASSWORD,
+            "OPENAI_API_KEY": "sk-synthetic",
+            "DATA_DIR": str(tmp_path),
+            "PROJECT_KEY_HASHES": raw,
+        })
+
+
+def test_config_from_env_passes_project_key_hashes_without_global_env(tmp_path, monkeypatch):
+    secret = "isolated-project-secret-0123456789"
+    digest = hashlib.sha256(secret.encode()).hexdigest()
+    monkeypatch.setenv("PROJECT_KEY_HASHES", "{}")
+    cfg = app.Config.from_env({
+        "IMAGE_MCP_TOKEN": PASSWORD,
+        "OPENAI_API_KEY": "sk-synthetic",
+        "DATA_DIR": str(tmp_path),
+        "PUBLIC_BASE_URL": BASE,
+        "PROJECT_KEY_HASHES": json.dumps({"isolated": digest}),
+    })
+    with make_client(cfg, FakeGenerator()) as client:
+        assert json.loads(invoke(client, "get_storage", key=secret, project="isolated"))["originals"] == 0

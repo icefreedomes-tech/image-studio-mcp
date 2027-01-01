@@ -34,7 +34,7 @@ from .admission import Admission
 from .jobs import Queue, job_tools, options
 from .library import access, library_tools
 from mcp.server.auth.middleware.auth_context import get_access_token
-from .oauth import SingleUserOAuthProvider
+from .oauth import SingleUserOAuthProvider, parse_project_key_hashes
 
 log = logging.getLogger("image_mcp")
 
@@ -121,6 +121,7 @@ class Config:
     xai_api_key: str = field(default='', repr=False)
     bfl_api_key: str = field(default='', repr=False)
     allowed_origins: tuple[str, ...] = ()
+    project_key_hashes: tuple[tuple[str, str], ...] | None = None
 
     @property
     def provider_keys(self):
@@ -181,6 +182,10 @@ class Config:
         public_links = env.get("IMAGE_MCP_PUBLIC_LINKS", "false").lower()
         if storage_limit <= 0 or body_limit <= 0 or public_links not in ("true", "false"):
             raise ConfigError("limits must be positive and IMAGE_MCP_PUBLIC_LINKS true or false")
+        try:
+            project_keys = parse_project_key_hashes(env.get("PROJECT_KEY_HASHES", "{}"), token)
+        except ValueError as error:
+            raise ConfigError(str(error)) from error
         return cls(
             token=token,
             openai_api_key=keys["openai"],
@@ -191,6 +196,7 @@ class Config:
             gemini_api_key=keys['gemini'], xai_api_key=keys['grok'], bfl_api_key=keys['flux'],
             public_links=public_links == "true", storage_limit_bytes=storage_limit, max_body_bytes=body_limit,
             allowed_origins=allowed_origins,
+            project_key_hashes=tuple(sorted(project_keys.items())),
         )
 
 
@@ -335,7 +341,12 @@ class ImageServer(MCPServer):
 
 def build_mcp(config: Config, generator: Generator) -> MCPServer:
     router = routing.Router(config.provider_keys, config.model, generator)
-    provider = SingleUserOAuthProvider(config.token, config.oauth_state_file, config.public_base_url)
+    provider = SingleUserOAuthProvider(
+        config.token,
+        config.oauth_state_file,
+        config.public_base_url,
+        project_keys=dict(config.project_key_hashes) if config.project_key_hashes is not None else None,
+    )
     mcp = ImageServer(
         "Image Studio MCP",
         instructions=(
